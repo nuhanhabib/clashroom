@@ -20,6 +20,13 @@ export class HostGame {
 
   /* ---------- lobby ---------- */
 
+  canJoin(key) {
+    if (this.players.has(key)) return { ok: true };
+    if (this.phase !== 'lobby') return { ok: false, reason: 'The match has already started.' };
+    if (this.players.size >= CONFIG.MAX_PLAYERS) return { ok: false, reason: 'This room is full.' };
+    return { ok: true };
+  }
+
   join(key, profile, isHost = false) {
     const existing = this.players.get(key);
     if (existing) {

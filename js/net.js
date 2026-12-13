@@ -75,18 +75,19 @@ export class HostSession {
       if (!msg || typeof msg !== 'object') return;
       if (!key) {
         if (msg.t !== 'hello' || typeof msg.key !== 'string' || msg.key === this.key) return;
-        const res = this.game.join(msg.key, msg, false);
-        if (!res.ok) {
-          conn.send({ t: 'reject', reason: res.reason });
+        const check = this.game.canJoin(msg.key);
+        if (!check.ok) {
+          conn.send({ t: 'reject', reason: check.reason });
           setTimeout(() => conn.close(), 500);
           return;
         }
         key = msg.key;
         const old = this.conns.get(key);
-        if (old && old !== conn) { try { old.close(); } catch (e) { /* ignore */ } }
         this.conns.set(key, conn);
+        if (old && old !== conn) { try { old.close(); } catch (e) { /* ignore */ } }
+        // Register the connection first, so a player rejoining mid-match gets the match state.
         conn.send({ t: 'welcome', you: key, code: this.code, isHost: false });
-        conn.send(this.game.roster());
+        this.game.join(key, msg, false);
         return;
       }
       if (msg.t === 'ping') { try { conn.send({ t: 'pong' }); } catch (e) { /* ignore */ } }

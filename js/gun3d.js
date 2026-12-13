@@ -216,7 +216,7 @@ export class Gun3D {
   constructor(canvas) {
     this.canvas = canvas;
     this.renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(50, 1, 0.01, 10);
@@ -266,7 +266,8 @@ export class Gun3D {
     if (this.running) return;
     this.running = true;
     this.last = performance.now();
-    requestAnimationFrame(this._loop);
+    this._resize();
+    if (!this.rafId) this.rafId = requestAnimationFrame(this._loop);
   }
 
   stop() { this.running = false; }
@@ -287,6 +288,7 @@ export class Gun3D {
   }
 
   _loop(now) {
+    this.rafId = 0;
     if (!this.running) return;
     const dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
@@ -341,7 +343,7 @@ export class Gun3D {
 
     if (this.visible) this.renderer.render(this.scene, this.camera);
     else this.renderer.clear();
-    requestAnimationFrame(this._loop);
+    this.rafId = requestAnimationFrame(this._loop);
   }
 
   dispose() {
