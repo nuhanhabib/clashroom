@@ -257,7 +257,8 @@ export function bodyGeometry(lm, vw, vh, visMin = CONFIG.VISIBILITY_MIN) {
   const ok = p => p.v >= visMin;
 
   const ls = P(LM.LSH), rs = P(LM.RSH);
-  if (!ok(ls) || !ok(rs)) return null;               // both shoulders must be clear
+  // One shoulder must be clear; the other may be partly hidden (someone standing side-on).
+  if (!(ok(ls) || ok(rs)) || Math.min(ls.v, rs.v) < visMin * 0.5) return null;
 
   const facePts = [LM.NOSE, LM.LEYE, LM.REYE, LM.LEAR, LM.REAR].map(P).filter(p => p.v >= visMin * 0.8);
   let lh = P(LM.LHIP), rh = P(LM.RHIP);

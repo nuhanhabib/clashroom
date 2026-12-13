@@ -39,6 +39,8 @@ export class Match {
     this.debug = false;
     this.grenades = CONFIG.GRENADES;
     this.throwing = false;
+    this.boomSentUntil = 0;
+    this.detectInterval = CONFIG.DETECT_INTERVAL_MS;
     this.grenadeTimer = null;
 
     this.phase = practice ? 'playing' : 'countdown';
@@ -176,7 +178,7 @@ export class Match {
     const mine = this.players.get(this.me);
     if (mine) {
       this.hp = mine.hp;
-      if (typeof mine.grenades === 'number' && !this.throwing) this.grenades = mine.grenades;
+      if (typeof mine.grenades === 'number' && !this.throwing && now0() > this.boomSentUntil) this.grenades = mine.grenades;
       if (!mine.alive && this.alive) this._goDown(null);
     }
     const now = performance.now();
@@ -412,6 +414,7 @@ export class Match {
     if (this.practice) {
       for (const h of hits) this._floater(h.dmg, false);
     } else if (this.session) {
+      this.boomSentUntil = performance.now() + 800;
       this.session.send({ t: 'boom', hits });
     }
   }
@@ -615,9 +618,13 @@ export class Match {
     if (this.destroyed) return;
     const now = performance.now();
 
-    if (this.detector && now - this.lastDetect >= CONFIG.DETECT_INTERVAL_MS) {
+    if (this.detector && now - this.lastDetect >= this.detectInterval) {
       this.lastDetect = now;
+      const t0 = performance.now();
       try { this._detect(now); } catch (e) { console.warn(e); }
+      // On slower phones, detect less often so the screen and buttons stay smooth.
+      const took = performance.now() - t0;
+      this.detectInterval = Math.max(CONFIG.DETECT_INTERVAL_MS, Math.min(120, this.detectInterval * 0.9 + took * 1.6 * 0.1));
     }
     this._updateTarget(now);
 
@@ -827,6 +834,8 @@ export class Match {
     this.video.style.transform = '';
   }
 }
+
+function now0() { return performance.now(); }
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
