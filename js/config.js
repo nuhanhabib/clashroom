@@ -3,7 +3,7 @@ export const CONFIG = {
 
   // Health and damage
   MAX_HP: 1000,
-  DAMAGE: { head: 200, torso: 100, arm: 80, leg: 50 },
+  DAMAGE: { head: 200, torso: 80, arm: 50, leg: 50 },  // per hit; nothing else does damage
   REGEN_DELAY_MS: 5000,       // health starts refilling after this long without being hit
   REGEN_PER_SEC: 25,          // health refilled per second (set 0 to turn off)
 
@@ -28,10 +28,11 @@ export const CONFIG = {
   MATCH_SECONDS: 300,         // when time runs out, highest health wins
   DISCONNECT_GRACE_MS: 30000, // a player who drops out is eliminated after this
 
-  // Aim help: how far outside a body part (in body-widths) still counts as a hit
-  AIM_ASSIST: 0.18,
-  HEAD_ASSIST: 0.05,
-  STICKY_TARGET_MS: 180,      // a target that just left the crosshair still counts this long
+  // Aim: how far outside a body part (in body-widths) still counts as a hit (0 = exact)
+  AIM_ASSIST: 0.04,
+  HEAD_ASSIST: 0,
+  STICKY_TARGET_MS: 100,      // a target that just left the crosshair still counts this long
+  HIT_STREAK: 3,              // hits in a row that start the red streak effect
 
   // Shirt colour matching (CIELAB distance, lower = stricter)
   COLOR_MATCH_MAX: 38,        // max distance to count as a player's shirt
@@ -43,7 +44,12 @@ export const CONFIG = {
   // Detection
   MAX_POSES: 4,
   DETECT_INTERVAL_MS: 30,
-  VISIBILITY_MIN: 0.35,
+  PERSON_INTERVAL_MS: 110,    // how often the person detector double-checks
+  PERSON_SCORE: 0.5,          // person detector confidence needed
+  PERSON_KEEP_MS: 300,        // person boxes stay valid this long
+  POSE_CONFIDENCE: 0.6,       // pose detector confidence needed
+  VISIBILITY_MIN: 0.6,        // a body point must be this clearly visible to be used
+  CONFIRM_FRAMES: 2,          // a body must be seen this many times in a row before it can be hit
 
   // Networking
   PEER_PREFIX: 'clashroom-v1-',
@@ -53,6 +59,8 @@ export const CONFIG = {
   // Libraries
   MEDIAPIPE_URL: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0/vision_bundle.mjs',
   MEDIAPIPE_WASM: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0/wasm',
+  THREE_URL: 'https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js',
+  PERSON_MODEL: 'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite',
   // "full" is more accurate; "lite" is used if the phone can't run the full model on its GPU.
   POSE_MODEL_FULL: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task',
   POSE_MODEL_LITE: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',

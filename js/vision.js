@@ -91,58 +91,108 @@ export function cameraErrorMessage(err) {
   return `Could not start the camera (${name || 'unknown error'}). Reload the page and try again.`;
 }
 
-/* ---------------- Pose detector ---------------- */
+/* ---------------- Detectors ---------------- */
+// Two models work together:
+//  - the pose model finds body points (head, shoulders, arms, hips, legs)
+//  - the person detector double-checks that it really is a person (not a chair)
 
 let detectorPromise = null;
+let visionPromise = null;
+
+function loadVision() {
+  if (!visionPromise) {
+    visionPromise = (async () => {
+      const mp = await import(CONFIG.MEDIAPIPE_URL);
+      const fileset = await mp.FilesetResolver.forVisionTasks(CONFIG.MEDIAPIPE_WASM);
+      return { mp, fileset };
+    })();
+    visionPromise.catch(() => { visionPromise = null; });
+  }
+  return visionPromise;
+}
+
+async function loadPose({ mp, fileset }) {
+  const make = (model, delegate) => mp.PoseLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: model, delegate },
+    runningMode: 'VIDEO',
+    numPoses: CONFIG.MAX_POSES,
+    minPoseDetectionConfidence: CONFIG.POSE_CONFIDENCE,
+    minPosePresenceConfidence: CONFIG.POSE_CONFIDENCE,
+    minTrackingConfidence: CONFIG.POSE_CONFIDENCE,
+  });
+  const options = [
+    [CONFIG.POSE_MODEL_FULL, 'GPU', 'full'],
+    [CONFIG.POSE_MODEL_LITE, 'GPU', 'lite'],
+    [CONFIG.POSE_MODEL_LITE, 'CPU', 'lite-cpu'],
+  ];
+  let lastErr;
+  for (const [model, delegate, label] of options) {
+    try { return { landmarker: await make(model, delegate), label }; }
+    catch (e) { lastErr = e; }
+  }
+  throw lastErr;
+}
+
+async function loadPerson({ mp, fileset }) {
+  const make = delegate => mp.ObjectDetector.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: CONFIG.PERSON_MODEL, delegate },
+    runningMode: 'VIDEO',
+    scoreThreshold: CONFIG.PERSON_SCORE,
+    categoryAllowlist: ['person'],
+    maxResults: CONFIG.MAX_POSES + 2,
+  });
+  try { return await make('GPU'); }
+  catch (e) {
+    try { return await make('CPU'); } catch (e2) { console.warn('Person detector unavailable', e2); return null; }
+  }
+}
 
 export function loadPoseDetector() {
   if (!detectorPromise) {
     detectorPromise = (async () => {
-      const mp = await import(CONFIG.MEDIAPIPE_URL);
-      const fileset = await mp.FilesetResolver.forVisionTasks(CONFIG.MEDIAPIPE_WASM);
-      const make = (model, delegate) => mp.PoseLandmarker.createFromOptions(fileset, {
-        baseOptions: { modelAssetPath: model, delegate },
-        runningMode: 'VIDEO',
-        numPoses: CONFIG.MAX_POSES,
-        minPoseDetectionConfidence: 0.3,
-        minPosePresenceConfidence: 0.3,
-        minTrackingConfidence: 0.3,
-      });
-      const options = [
-        [CONFIG.POSE_MODEL_FULL, 'GPU', 'full'],
-        [CONFIG.POSE_MODEL_LITE, 'GPU', 'lite'],
-        [CONFIG.POSE_MODEL_LITE, 'CPU', 'lite-cpu'],
-      ];
-      let lastErr;
-      for (const [model, delegate, label] of options) {
-        try {
-          const lm = await make(model, delegate);
-          const d = new PoseDetector(lm);
-          d.label = label;
-          return d;
-        } catch (e) { lastErr = e; }
-      }
-      throw lastErr;
+      const vision = await loadVision();
+      const [pose, person] = await Promise.all([loadPose(vision), loadPerson(vision)]);
+      return new PoseDetector(pose.landmarker, person, pose.label + (person ? ' + person check' : ''));
     })();
     detectorPromise.catch(() => { detectorPromise = null; });
   }
   return detectorPromise;
 }
 
+function stamp(prev) {
+  const ts = performance.now();
+  return ts <= prev ? prev + 1 : ts;
+}
+
 export class PoseDetector {
-  constructor(landmarker) {
+  constructor(landmarker, personDetector, label) {
     this.landmarker = landmarker;
+    this.person = personDetector;
+    this.label = label;
     this.lastTs = 0;
+    this.lastPersonTs = 0;
   }
+
+  get hasPersonCheck() { return !!this.person; }
 
   // Returns an array of poses (each 33 normalised landmarks) or null if no frame.
   detect(video) {
     if (!video || video.readyState < 2 || !video.videoWidth) return null;
-    let ts = performance.now();
-    if (ts <= this.lastTs) ts = this.lastTs + 1;
-    this.lastTs = ts;
-    const result = this.landmarker.detectForVideo(video, ts);
+    this.lastTs = stamp(this.lastTs);
+    const result = this.landmarker.detectForVideo(video, this.lastTs);
     return result && result.landmarks ? result.landmarks : [];
+  }
+
+  // Returns person boxes in video pixels [{ x, y, w, h, score }], or null if unavailable.
+  detectPeople(video) {
+    if (!this.person || !video || video.readyState < 2 || !video.videoWidth) return null;
+    this.lastPersonTs = stamp(this.lastPersonTs);
+    const result = this.person.detectForVideo(video, this.lastPersonTs);
+    return (result && result.detections ? result.detections : []).map(d => ({
+      x: d.boundingBox.originX, y: d.boundingBox.originY,
+      w: d.boundingBox.width, h: d.boundingBox.height,
+      score: d.categories && d.categories[0] ? d.categories[0].score : 0,
+    }));
   }
 }
 
@@ -201,27 +251,33 @@ const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 const lerp = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
 
 // Convert one pose into simple shapes in video pixel space.
-// vw/vh: video size in pixels (any consistent unit works).
+// Returns null when the points don't look like a real, clearly visible person.
 export function bodyGeometry(lm, vw, vh, visMin = CONFIG.VISIBILITY_MIN) {
   const P = i => ({ x: lm[i].x * vw, y: lm[i].y * vh, v: lm[i].visibility ?? 1 });
   const ok = p => p.v >= visMin;
 
   const ls = P(LM.LSH), rs = P(LM.RSH);
-  if (!ok(ls) && !ok(rs)) return null;
+  if (!ok(ls) || !ok(rs)) return null;               // both shoulders must be clear
+
+  const facePts = [LM.NOSE, LM.LEYE, LM.REYE, LM.LEAR, LM.REAR].map(P).filter(p => p.v >= visMin * 0.8);
+  let lh = P(LM.LHIP), rh = P(LM.RHIP);
+  const hipsOk = ok(lh) && ok(rh);
+  if (!facePts.length && !hipsOk) return null;      // need a head or hips as well
 
   const shMid = mid(ls, rs);
   const sw = dist(ls, rs);
-  let lh = P(LM.LHIP), rh = P(LM.RHIP);
-  const hipsOk = ok(lh) || ok(rh);
   const torsoLen = hipsOk ? dist(shMid, mid(lh, rh)) : 0;
-  const scale = Math.max(sw, torsoLen * 0.7, 12);
+  const scale = Math.max(sw, torsoLen * 0.7);
+  if (scale < vw * 0.025) return null;               // too small / far to judge
+  if (hipsOk && sw > 4 && (torsoLen / sw < 0.5 || torsoLen / sw > 5)) return null; // not body-shaped
 
   // "Down" direction of the body (perpendicular to the shoulder line).
-  let down = { x: -(rs.y - ls.y), y: rs.x - ls.x };
+  let down = hipsOk
+    ? { x: mid(lh, rh).x - shMid.x, y: mid(lh, rh).y - shMid.y }
+    : { x: -(rs.y - ls.y), y: rs.x - ls.x };
   const dl = Math.hypot(down.x, down.y) || 1;
   down = { x: down.x / dl, y: down.y / dl };
-  if (down.y < 0) down = { x: -down.x, y: -down.y };
-  if (sw < 4) down = { x: 0, y: 1 };
+  if (!hipsOk && down.y < 0) down = { x: -down.x, y: -down.y };
 
   let synthetic = false;
   if (!hipsOk) {
@@ -232,7 +288,7 @@ export function bodyGeometry(lm, vw, vh, visMin = CONFIG.VISIBILITY_MIN) {
 
   // When someone stands side-on the shoulders overlap; give the torso a minimum width.
   let A = ls, B = rs, C = rh, D = lh;
-  const minHalf = scale * 0.25;
+  const minHalf = scale * 0.22;
   if (sw < minHalf * 2) {
     const side = { x: down.y, y: -down.x };
     const hm = mid(lh, rh);
@@ -242,22 +298,20 @@ export function bodyGeometry(lm, vw, vh, visMin = CONFIG.VISIBILITY_MIN) {
     D = { x: hm.x - side.x * minHalf, y: hm.y - side.y * minHalf };
   }
   const colorQuad = [A, B, C, D];
-  const centroid = {
-    x: (A.x + B.x + C.x + D.x) / 4,
-    y: (A.y + B.y + C.y + D.y) / 4,
-  };
-  const torso = colorQuad.map(p => lerp(centroid, p, 1.12));
+  const centroid = { x: (A.x + B.x + C.x + D.x) / 4, y: (A.y + B.y + C.y + D.y) / 4 };
+  const torso = colorQuad.map(p => lerp(centroid, p, 1.04));
 
-  // Head
-  const facePts = [LM.NOSE, LM.LEYE, LM.REYE, LM.LEAR, LM.REAR].map(P).filter(ok);
+  // Head: a circle around the face points, sized from the ears/eyes, kept above the shoulders.
   let head;
   if (facePts.length) {
-    const c = facePts.reduce((s, p) => ({ x: s.x + p.x / facePts.length, y: s.y + p.y / facePts.length }), { x: 0, y: 0 });
-    const le = P(LM.LEAR), re = P(LM.REAR);
-    const earW = ok(le) && ok(re) ? dist(le, re) : 0;
-    head = { c, r: Math.max(scale * 0.42, earW * 0.8) };
+    const c = facePts.reduce((s2, p) => ({ x: s2.x + p.x / facePts.length, y: s2.y + p.y / facePts.length }), { x: 0, y: 0 });
+    const le = P(LM.LEAR), re = P(LM.REAR), ley = P(LM.LEYE), rey = P(LM.REYE);
+    let r = scale * 0.26;
+    if (le.v >= visMin * 0.8 && re.v >= visMin * 0.8) r = Math.max(r * 0.7, dist(le, re) * 0.62);
+    else if (ley.v >= visMin * 0.8 && rey.v >= visMin * 0.8) r = Math.max(r * 0.7, dist(ley, rey) * 1.5);
+    head = { c, r: Math.min(r, scale * 0.42) };
   } else {
-    head = { c: { x: shMid.x - down.x * scale * 0.75, y: shMid.y - down.y * scale * 0.75 }, r: scale * 0.4 };
+    head = { c: { x: shMid.x - down.x * scale * 0.62, y: shMid.y - down.y * scale * 0.62 }, r: scale * 0.24 };
   }
 
   const seg = (i, j, thick) => {
@@ -265,15 +319,15 @@ export function bodyGeometry(lm, vw, vh, visMin = CONFIG.VISIBILITY_MIN) {
     return ok(a) && ok(b) ? { a, b, r: thick } : null;
   };
   const arms = [
-    seg(LM.LSH, LM.LEL, scale * 0.2), seg(LM.LEL, LM.LWR, scale * 0.17),
-    seg(LM.RSH, LM.REL, scale * 0.2), seg(LM.REL, LM.RWR, scale * 0.17),
+    seg(LM.LSH, LM.LEL, scale * 0.14), seg(LM.LEL, LM.LWR, scale * 0.11),
+    seg(LM.RSH, LM.REL, scale * 0.14), seg(LM.REL, LM.RWR, scale * 0.11),
   ].filter(Boolean);
   const legs = synthetic ? [] : [
-    seg(LM.LHIP, LM.LKN, scale * 0.27), seg(LM.LKN, LM.LAN, scale * 0.22),
-    seg(LM.RHIP, LM.RKN, scale * 0.27), seg(LM.RKN, LM.RAN, scale * 0.22),
+    seg(LM.LHIP, LM.LKN, scale * 0.19), seg(LM.LKN, LM.LAN, scale * 0.15),
+    seg(LM.RHIP, LM.RKN, scale * 0.19), seg(LM.RKN, LM.RAN, scale * 0.15),
   ].filter(Boolean);
 
-  return { head, torso, colorQuad, arms, legs, centroid, scale, synthetic };
+  return { head, torso, colorQuad, arms, legs, centroid, scale, synthetic, shMid, down };
 }
 
 function pointInPolygon(pt, poly) {
@@ -302,8 +356,13 @@ function distToPolygon(p, poly) {
 
 // How far point (x, y) is outside each body part (0 or less = directly on it).
 function partExcess(geom, p) {
+  // A point at or below the shoulder line is never the head.
+  const along = (p.x - geom.shMid.x) * geom.down.x + (p.y - geom.shMid.y) * geom.down.y;
+  const headE = along > -geom.scale * 0.05
+    ? Infinity
+    : Math.hypot(p.x - geom.head.c.x, p.y - geom.head.c.y) - geom.head.r;
   const out = [
-    ['head', Math.hypot(p.x - geom.head.c.x, p.y - geom.head.c.y) - geom.head.r],
+    ['head', headE],
     ['torso', distToPolygon(p, geom.torso)],
   ];
   for (const s of geom.arms) out.push(['arm', distToSegment(p, s.a, s.b) - s.r]);

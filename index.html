@@ -13,6 +13,14 @@
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
   <link rel="stylesheet" href="css/style.css">
   <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js"></script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+      }
+    }
+  </script>
 </head>
 <body>
 
@@ -117,57 +125,15 @@
   <canvas id="debug-canvas" hidden></canvas>
   <div id="vignette"></div>
 
-  <!-- Red dot sight (shown while aiming) -->
-  <svg id="sight" viewBox="0 0 400 300" aria-hidden="true">
-    <defs>
-      <radialGradient id="dotglow">
-        <stop offset="0" stop-color="#ff4040" stop-opacity="1"/>
-        <stop offset="1" stop-color="#ff0000" stop-opacity="0"/>
-      </radialGradient>
-    </defs>
-    <path d="M40 20 h320 a20 20 0 0 1 20 20 v220 a20 20 0 0 1 -20 20 h-320 a20 20 0 0 1 -20 -20 v-220 a20 20 0 0 1 20 -20z
-             M70 55 v190 h260 v-190z" fill="#17191c" fill-rule="evenodd"/>
-    <rect x="70" y="55" width="260" height="190" fill="#7fd6ff" opacity="0.06"/>
-    <circle cx="200" cy="150" r="14" fill="url(#dotglow)"/>
-    <circle cx="200" cy="150" r="3.2" fill="#ff2a2a"/>
-    <rect x="150" y="270" width="100" height="30" fill="#17191c"/>
-  </svg>
-
-  <!-- Gun -->
-  <div id="gun-wrap">
-    <svg id="gun" viewBox="0 0 400 300" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-      <g transform="translate(60 40) rotate(20)">
-        <rect x="-14" y="46" width="22" height="22" rx="3" fill="#1f2125"/>
-        <rect x="4" y="51" width="100" height="12" fill="#2a2d31"/>
-        <rect x="88" y="38" width="128" height="38" rx="6" fill="#383c42"/>
-        <rect x="88" y="38" width="16" height="38" rx="4" fill="#c47a35"/>
-        <rect x="118" y="44" width="80" height="5" rx="2" fill="#2a2d31"/>
-        <rect x="118" y="65" width="80" height="5" rx="2" fill="#2a2d31"/>
-        <path d="M206 30 h126 l8 14 v40 h-148 v-44z" fill="#2f3237"/>
-        <rect x="222" y="6" width="58" height="28" rx="5" fill="#1c1e21"/>
-        <rect x="230" y="11" width="10" height="18" rx="2" fill="#b33" opacity="0.9"/>
-        <rect x="246" y="2" width="20" height="8" rx="2" fill="#1c1e21"/>
-        <path d="M248 84 h36 l12 58 l-34 6z" fill="#26282c"/>
-        <path d="M310 82 h28 l12 58 l-28 4z" fill="#b8742f"/>
-        <path d="M334 36 l70 8 v52 l-70 -12z" fill="#2f3237"/>
-        <rect x="380" y="42" width="24" height="56" rx="4" fill="#c47a35"/>
-        <ellipse cx="150" cy="82" rx="38" ry="20" fill="#202226"/>
-        <ellipse cx="142" cy="76" rx="24" ry="9" fill="#2c2f34"/>
-        <path d="M150 92 l-40 90 h70 l10 -84z" fill="#25282d"/>
-        <ellipse cx="338" cy="116" rx="30" ry="24" fill="#202226"/>
-        <path d="M330 130 l40 80 h80 l-60 -100z" fill="#25282d"/>
-      </g>
-    </svg>
-    <div id="muzzle"></div>
-  </div>
-
+  <div id="streak"></div>
+  <canvas id="gun-canvas"></canvas>
   <div id="grenade-fly"></div>
   <div id="boom-fx"></div>
   <div class="hud">
     <div id="crosshair"><i></i><i></i><i></i><i></i></div>
     <div id="hitmarker"><i></i><i></i><i></i><i></i></div>
     <div id="target-label" hidden></div>
-    <div id="combo" hidden>0</div>
+    <div id="dmg-layer"></div>
 
     <div class="hud-top">
       <div class="hud-tl">

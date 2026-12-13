@@ -49,9 +49,14 @@ export class Match {
     this.bodies = [];
     this.tracks = new Map();
     this.lastDetect = 0;
+    this.lastPeople = 0;
+    this.people = [];          // person boxes from the person detector
+    this.peopleAt = 0;
+    this.seen = [];            // recent bodies, to require a body to be seen a few times
     this.target = null;
     this.sticky = null;
-    this.combo = { total: 0, t: 0, head: false };
+    this.streak = { n: 0, t: 0 };
+    this.gun = null;
     this.leaveArmed = 0;
     this.hintAt = 0;
     this.ended = false;
@@ -59,6 +64,17 @@ export class Match {
     this._bind();
     this.camera.attach(this.video);
     this._resetHud();
+    import('./gun3d.js')
+      .then(m => m.getGun($(root, '#gun-canvas')))
+      .then(g => {
+        if (this.destroyed) return;
+        this.gun = g;
+        g.setAiming(false);
+        g.setDown(!this.alive);
+        g.setVisible(true);
+        g.start();
+      })
+      .catch(e => console.warn('3D gun unavailable', e));
     this.raf = requestAnimationFrame(() => this._loop());
   }
 
@@ -102,7 +118,8 @@ export class Match {
     $(r, '#end-overlay').hidden = true;
     $(r, '#countdown').hidden = true;
     $(r, '#feed').innerHTML = '';
-    $(r, '#combo').hidden = true;
+    $(r, '#dmg-layer').innerHTML = '';
+    $(r, '#streak').style.opacity = 0;
     this.debugCanvas.hidden = true;
     this._updateHp();
     this._updateAmmo();
@@ -192,7 +209,8 @@ export class Match {
   }
 
   _onHitOk(msg) {
-    this._addCombo(msg.dmg, msg.part === 'head');
+    this._floater(msg.dmg, msg.part === 'head');
+    this._streakHit(msg.kill);
     if (msg.part === 'head') sound.headshot();
     else if (msg.part !== 'boom') sound.hit();
     if (msg.kill) {
@@ -228,6 +246,7 @@ export class Match {
     sound.down();
     vibrate([200, 80, 300]);
     this.root.classList.add('dead');
+    if (this.gun) this.gun.setDown(true);
     const o = $(this.root, '#down-overlay');
     $(o, '#down-by').textContent = by ? `Tagged by ${this.name(by)}` : 'You are out';
     o.hidden = false;
@@ -271,6 +290,7 @@ export class Match {
     this.aiming = !!on && this.alive && !this.ended;
     this.root.classList.toggle('aiming', this.aiming);
     this.video.style.transform = this.aiming ? `scale(${CONFIG.AIM_ZOOM})` : '';
+    if (this.gun) this.gun.setAiming(this.aiming);
   }
 
   canShoot() {
@@ -291,7 +311,8 @@ export class Match {
     if (t && t.part) {
       this._hitmarker(t.part === 'head');
       if (this.practice) {
-        this._addCombo(CONFIG.DAMAGE[t.part], t.part === 'head');
+        this._floater(CONFIG.DAMAGE[t.part], t.part === 'head');
+        this._streakHit(false);
         if (t.part === 'head') sound.headshot(); else sound.hit();
       } else if (t.id) {
         this.session.send({ t: 'hit', target: t.id, part: t.part });
@@ -318,6 +339,7 @@ export class Match {
     fill.style.transition = `height ${CONFIG.RELOAD_MS}ms linear`;
     fill.style.height = '100%';
     $(this.root, '#reload-btn').style.setProperty('--reload-ms', `${CONFIG.RELOAD_MS}ms`);
+    if (this.gun) this.gun.reload(CONFIG.RELOAD_MS);
     $(this.root, '#low-ammo').hidden = true;
     this.reloadTimer = setTimeout(() => {
       this.reloading = false;
@@ -329,14 +351,7 @@ export class Match {
   }
 
   _kick() {
-    const gun = $(this.root, '#gun-wrap');
-    gun.classList.remove('kick');
-    void gun.offsetWidth;
-    gun.classList.add('kick');
-    const flash = $(this.root, '#muzzle');
-    flash.classList.remove('show');
-    void flash.offsetWidth;
-    flash.classList.add('show');
+    if (this.gun) this.gun.fire();
   }
 
   /* ---------- grenade ---------- */
@@ -354,6 +369,13 @@ export class Match {
     void g.offsetWidth;
     g.classList.add('fly');
     this.grenadeTimer = setTimeout(() => this._explode(), CONFIG.GRENADE_FUSE_MS);
+    if (this.practice) {
+      setTimeout(() => {
+        if (this.destroyed) return;
+        this.grenades = Math.min(CONFIG.GRENADES, this.grenades + 1);
+        this._updateGrenades();
+      }, CONFIG.GRENADE_RECHARGE_MS);
+    }
   }
 
   // Damage everyone identified near the centre of the screen at the moment of the blast.
@@ -377,7 +399,7 @@ export class Match {
       const radius = CONFIG.GRENADE_RADIUS * shown;
       const seen = new Set();
       for (const b of this.bodies) {
-        if (!b.id || seen.has(b.id)) continue;
+        if (!b.id || !b.confirmed || seen.has(b.id)) continue;
         const c = b.geom.centroid;
         const d = Math.max(0, Math.hypot(c.x - cx, c.y - cy) - b.geom.scale * 0.5);
         if (d > radius) continue;
@@ -388,7 +410,7 @@ export class Match {
       }
     }
     if (this.practice) {
-      for (const h of hits) this._addCombo(h.dmg, false);
+      for (const h of hits) this._floater(h.dmg, false);
     } else if (this.session) {
       this.session.send({ t: 'boom', hits });
     }
@@ -440,20 +462,60 @@ export class Match {
     if (labDistance(next, l.base) < CONFIG.COLOR_MATCH_MAX) l.lab = next;
   }
 
+  // Person boxes from the second detector; null when it isn't available.
+  _peopleBoxes(now) {
+    if (!this.detector || !this.detector.hasPersonCheck) return null;
+    if (now - this.lastPeople >= CONFIG.PERSON_INTERVAL_MS) {
+      this.lastPeople = now;
+      const boxes = this.detector.detectPeople(this.video);
+      if (boxes) { this.people = boxes; this.peopleAt = now; }
+    }
+    return now - this.peopleAt <= CONFIG.PERSON_KEEP_MS ? this.people : [];
+  }
+
+  _boxFor(geom, boxes) {
+    if (!boxes) return { x: -1e9, y: -1e9, w: 2e9, h: 2e9 };
+    let best = null;
+    for (const b of boxes) {
+      const padX = b.w * 0.12, padY = b.h * 0.08;
+      const inside = pt => pt.x >= b.x - padX && pt.x <= b.x + b.w + padX && pt.y >= b.y - padY && pt.y <= b.y + b.h + padY;
+      if (inside(geom.shMid) && inside(geom.centroid) && (!best || b.score > best.score)) best = b;
+    }
+    return best;
+  }
+
   _detect(now) {
     if (!this.detector) return;
     const poses = this.detector.detect(this.video);
     if (!poses) return;
     const vw = this.video.videoWidth, vh = this.video.videoHeight;
+    const boxes = this._peopleBoxes(now);
     const frame = poses.length ? this.sampler.grab(this.video) : null;
 
     const bodies = [];
     for (const lm of poses) {
       const geom = bodyGeometry(lm, vw, vh);
       if (!geom) continue;
+      // Must also be found by the person detector (rules out chairs, PCs, etc.)
+      const box = this._boxFor(geom, boxes);
+      if (!box) continue;
       const color = frame ? torsoColor(geom, frame, vw, vh) : null;
-      bodies.push({ geom, color, id: null, dist: null });
+      bodies.push({ geom, box, color, id: null, dist: null, confirmed: false });
     }
+
+    // A body must be seen in a few detections in a row before it can be hit.
+    const nextSeen = [];
+    for (const b of bodies) {
+      let prev = null;
+      for (const s of this.seen) {
+        const d = Math.hypot(s.x - b.geom.centroid.x, s.y - b.geom.centroid.y);
+        if (d < Math.max(s.scale, b.geom.scale) * 0.9 && (!prev || d < prev.d)) prev = { ...s, d };
+      }
+      const count = prev ? prev.count + 1 : 1;
+      b.confirmed = count >= CONFIG.CONFIRM_FRAMES;
+      nextSeen.push({ x: b.geom.centroid.x, y: b.geom.centroid.y, scale: b.geom.scale, count });
+    }
+    this.seen = nextSeen;
 
     if (this.practice) {
       for (const b of bodies) b.id = 'practice';
@@ -478,15 +540,16 @@ export class Match {
       for (const b of bodies) {
         if (b.id) continue;
         let best = null;
+        const aliveIds = new Set(cands.map(c => c.id));
         for (const [id, tr] of this.tracks) {
-          if (used.has(id) || now - tr.t > CONFIG.TRACK_KEEP_MS) continue;
+          if (used.has(id) || !aliveIds.has(id) || now - tr.t > CONFIG.TRACK_KEEP_MS) continue;
           const d = Math.hypot(tr.x - b.geom.centroid.x, tr.y - b.geom.centroid.y);
           if (d < Math.max(tr.scale, b.geom.scale) * 1.5 && (!best || d < best.d)) best = { id, d };
         }
         if (best) { b.id = best.id; used.add(best.id); }
       }
-      // Only one opponent left: anyone in view must be them.
-      if (cands.length === 1) {
+      // 1-vs-1 match: anyone in view must be the opponent.
+      if (cands.length === 1 && this.players.size === 2) {
         const only = cands[0].id;
         if (!used.has(only)) {
           const b = bodies.filter(x => !x.id).sort((a, c) => c.geom.scale - a.geom.scale)[0];
@@ -506,6 +569,9 @@ export class Match {
     const cx = (this.vw || 0) / 2, cy = (this.vh || 0) / 2;
     let found = null;
     for (const b of this.bodies) {
+      if (!b.confirmed) continue;
+      const bx = b.box;
+      if (cx < bx.x || cx > bx.x + bx.w || cy < bx.y || cy > bx.y + bx.h) continue;
       const h = hitTest(b.geom, cx, cy, CONFIG.AIM_ASSIST, CONFIG.HEAD_ASSIST);
       if (!h) continue;
       const better = !found ||
@@ -557,9 +623,9 @@ export class Match {
 
     if (!this.practice && !this.ended) this._tickClock(now);
     if (this.firing && now - this.lastShot >= CONFIG.FIRE_INTERVAL_MS) this.shoot(now);
-    if (this.combo.total && now - this.combo.t > 1400) {
-      this.combo.total = 0;
-      $(this.root, '#combo').hidden = true;
+    if (this.streak.n && now - this.streak.t > 1200) {
+      this.streak.n = 0;
+      $(this.root, '#streak').style.opacity = 0;
     }
     if (this.debug) this._drawDebug();
 
@@ -648,20 +714,33 @@ export class Match {
     if (head) h.classList.add('head');
   }
 
-  // Damage from hits in quick succession adds up into one growing number.
-  _addCombo(dmg, head) {
+  // The damage of each hit, shown next to the crosshair.
+  _floater(dmg, head) {
+    const layer = $(this.root, '#dmg-layer');
+    const el = document.createElement('div');
+    el.className = 'dmg' + (head ? ' head' : '');
+    el.textContent = dmg;
+    el.style.left = `calc(50% + ${28 + Math.random() * 40}px)`;
+    el.style.top = `calc(50% - ${30 + Math.random() * 35}px)`;
+    layer.appendChild(el);
+    while (layer.children.length > 8) layer.firstChild.remove();
+    setTimeout(() => el.remove(), 800);
+  }
+
+  // Several hits in a row turn the screen edges red, stronger with each hit.
+  _streakHit(kill) {
     const now = performance.now();
-    if (now - this.combo.t > 1400) this.combo = { total: 0, t: now, head: false };
-    this.combo.total += dmg;
-    this.combo.t = now;
-    this.combo.head = head;
-    const el = $(this.root, '#combo');
-    el.textContent = this.combo.total;
-    el.classList.toggle('head', head);
-    el.hidden = false;
-    el.classList.remove('pop');
-    void el.offsetWidth;
-    el.classList.add('pop');
+    this.streak.n = now - this.streak.t < 1200 ? this.streak.n + 1 : 1;
+    this.streak.t = now;
+    const el = $(this.root, '#streak');
+    if (this.streak.n >= CONFIG.HIT_STREAK) {
+      el.style.opacity = Math.min(1, 0.35 + (this.streak.n - CONFIG.HIT_STREAK) * 0.12);
+    }
+    if (kill) {
+      el.classList.remove('kill');
+      void el.offsetWidth;
+      el.classList.add('kill');
+    }
   }
 
   _drawDebug() {
@@ -707,6 +786,11 @@ export class Match {
       const label = this.practice ? 'person' : (b.id ? `${this.name(b.id)}${b.dist != null ? ' (' + b.dist.toFixed(0) + ')' : ''}` : 'unknown');
       ctx.fillText(label, X(g.head.c.x) - 30, Y(g.head.c.y) - g.head.r * s - 6);
     }
+    ctx.setLineDash([6, 4]);
+    ctx.strokeStyle = 'rgba(255,255,0,0.8)';
+    ctx.lineWidth = 1.5;
+    for (const b of this.people) ctx.strokeRect(X(b.x), Y(b.y), b.w * s, b.h * s);
+    ctx.setLineDash([]);
     if (this.detector && this.detector.label) {
       ctx.fillStyle = 'rgba(255,255,255,0.7)';
       ctx.font = '12px system-ui, sans-serif';
@@ -736,6 +820,7 @@ export class Match {
     clearTimeout(this._bannerTimer);
     for (const [el, ev, fn, opts] of this._handlers) el.removeEventListener(ev, fn, opts);
     this.root.classList.remove('reloading', 'shake');
+    if (this.gun) { this.gun.setAiming(false); this.gun.setDown(false); this.gun.stop(); }
     $(this.root, '#ammo-fill').style.transition = '';
     this.camera.views.delete(this.video);
     this.video.srcObject = null;
