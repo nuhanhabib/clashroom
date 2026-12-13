@@ -1,6 +1,6 @@
 // App flow: safety -> profile (name + shirt scan) -> home -> lobby -> match.
 import { CONFIG } from './config.js';
-import { Camera, loadPoseDetector, FrameSampler, centerColor } from './vision.js';
+import { Camera, loadPoseDetector, FrameSampler, centerColor, cameraErrorMessage } from './vision.js';
 import { rgbCss } from './color.js';
 import { HostSession, ClientSession } from './net.js';
 import { Match } from './game.js';
@@ -173,8 +173,9 @@ async function openScanner() {
   try {
     await app.camera.start(app.camera.facing);
   } catch (e) {
-    toast('Camera permission is needed to scan your shirt.');
+    console.error(e);
     closeScanner();
+    toast(cameraErrorMessage(e), 10000);
   }
 }
 
@@ -359,8 +360,9 @@ function startMatch({ practice = false } = {}) {
   });
   show('screen-game');
   keepAwake(true);
-  app.camera.start('environment').catch(() => {
-    toast('Camera permission is needed to play.');
+  app.camera.start('environment').catch(e => {
+    console.error(e);
+    toast(cameraErrorMessage(e), 10000);
   });
   return app.match;
 }
@@ -420,8 +422,10 @@ function routeStart() {
 function init() {
   const saved = store.get('cs-profile');
   if (saved && saved.key) app.profile = saved;
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    toast('This browser cannot use the camera. Open the game over https:// in Chrome or Safari.', 8000);
+  if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    const e = new Error('insecure');
+    e.name = 'InsecureContext';
+    toast(cameraErrorMessage(e), 10000);
   }
   startDetector();
   routeStart();

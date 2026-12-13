@@ -17,10 +17,28 @@ export class Camera {
     if (this.stream && facing === this.facing) return this.stream;
     this.stop(false);
     this.facing = facing;
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } },
-    });
+    if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      const e = new Error('insecure');
+      e.name = 'InsecureContext';
+      throw e;
+    }
+    const attempts = [
+      { audio: false, video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } } },
+      { audio: false, video: { facingMode: { ideal: facing } } },
+      { audio: false, video: true },
+    ];
+    let lastErr = null;
+    for (const constraints of attempts) {
+      try {
+        this.stream = await navigator.mediaDevices.getUserMedia(constraints);
+        break;
+      } catch (err) {
+        lastErr = err;
+        // Permission problems won't be fixed by asking differently.
+        if (err && (err.name === 'NotAllowedError' || err.name === 'SecurityError')) break;
+      }
+    }
+    if (!this.stream) throw lastErr || new Error('Camera unavailable');
     for (const v of this.views) this._bind(v);
     return this.stream;
   }
@@ -48,6 +66,29 @@ export class Camera {
     this.stream = null;
     if (clearViews) for (const v of this.views) v.srcObject = null;
   }
+}
+
+// A clear explanation of why the camera could not start, with what to do.
+export function cameraErrorMessage(err) {
+  const name = err && err.name;
+  const ua = navigator.userAgent || '';
+  const inApp = /FBAN|FBAV|FB_IAB|Messenger|Instagram|Line\/|Telegram|WhatsApp|imo|; wv\)/i.test(ua);
+  if (inApp) {
+    return 'This app\'s built-in browser blocks the camera. Tap ⋮ (menu) and choose "Open in Chrome", or copy the link into Chrome.';
+  }
+  if (name === 'InsecureContext') {
+    return 'The camera only works on the https:// link. Open https://nuhanhabib.github.io/clashroom/ in Chrome.';
+  }
+  if (name === 'NotAllowedError' || name === 'SecurityError') {
+    return 'Camera is blocked for this website. Tap the icon left of the web address → Permissions (or Site settings) → Camera → Allow, then reload the page.';
+  }
+  if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+    return 'No usable camera was found on this device.';
+  }
+  if (name === 'NotReadableError' || name === 'AbortError') {
+    return 'The camera is being used by another app. Close other camera apps (or restart Chrome) and try again.';
+  }
+  return `Could not start the camera (${name || 'unknown error'}). Reload the page and try again.`;
 }
 
 /* ---------------- Pose detector ---------------- */
