@@ -1,0 +1,599 @@
+// One match (or practice session) on this phone: camera, aiming, shooting and HUD.
+import { CONFIG } from './config.js';
+import { FrameSampler, bodyGeometry, hitPart, torsoColor } from './vision.js';
+import { matchColor, rgbCss } from './color.js';
+import { sound, vibrate } from './sound.js';
+import { ClipRecorder } from './recorder.js';
+
+const PART_LABEL = { head: 'HEAD', torso: 'BODY', arm: 'ARM', leg: 'LEG' };
+const $ = (root, sel) => root.querySelector(sel);
+
+export class Match {
+  constructor({ root, camera, detector, session, me, roster, practice = false, onLeave, onPlayAgain }) {
+    this.root = root;
+    this.camera = camera;
+    this.detector = detector;
+    this.session = session;
+    this.me = me;
+    this.practice = practice;
+    this.onLeave = onLeave;
+    this.onPlayAgain = onPlayAgain;
+
+    this.video = $(root, '#game-video');
+    this.debugCanvas = $(root, '#debug-canvas');
+    this.sampler = new FrameSampler(160);
+
+    this.players = new Map();
+    this.setRoster(roster || []);
+
+    this.hp = CONFIG.MAX_HP;
+    this.alive = true;
+    this.ammo = CONFIG.MAG_SIZE;
+    this.reloading = false;
+    this.reloadTimer = null;
+    this.firing = false;
+    this.lastShot = 0;
+    this.aiming = false;
+    this.debug = false;
+
+    this.phase = practice ? 'playing' : 'countdown';
+    this.startLocal = 0;
+    this.endLocal = 0;
+    this.countdownShown = -1;
+
+    this.bodies = [];
+    this.tracks = new Map();
+    this.lastDetect = 0;
+    this.target = null;
+    this.floaters = [];
+    this.feedItems = [];
+    this.hurtAt = 0;
+    this.leaveArmed = 0;
+    this.hintAt = 0;
+    this.ended = false;
+
+    this.recorder = new ClipRecorder(this);
+    this._bind();
+    this.camera.attach(this.video);
+    this._resetHud();
+    this.raf = requestAnimationFrame(t => this._loop(t));
+  }
+
+  /* ---------- setup ---------- */
+
+  _bind() {
+    const r = this.root;
+    this._handlers = [];
+    const on = (el, ev, fn, opts) => { el.addEventListener(ev, fn, opts); this._handlers.push([el, ev, fn, opts]); };
+
+    const fire = $(r, '#fire-btn');
+    on(fire, 'pointerdown', e => { e.preventDefault(); sound.unlock(); this.firing = true; fire.classList.add('pressed'); });
+    const stop = () => { this.firing = false; fire.classList.remove('pressed'); };
+    on(fire, 'pointerup', stop);
+    on(fire, 'pointercancel', stop);
+    on(fire, 'pointerleave', stop);
+
+    on($(r, '#aim-btn'), 'click', () => this.setAiming(!this.aiming));
+    on($(r, '#reload-btn'), 'click', () => this.startReload());
+    on($(r, '#leave-btn'), 'click', () => this._leaveTap());
+    on($(r, '#debug-btn'), 'click', () => { this.debug = !this.debug; this.debugCanvas.hidden = !this.debug; });
+    on($(r, '#rec-btn'), 'click', () => this.recorder.toggle());
+    on($(r, '#spectate-btn'), 'click', () => { $(r, '#down-overlay').hidden = true; this.root.classList.add('spectating'); });
+    on($(r, '#down-leave-btn'), 'click', () => this.leave());
+    on($(r, '#end-leave-btn'), 'click', () => this.leave());
+    on($(r, '#play-again-btn'), 'click', () => this.onPlayAgain && this.onPlayAgain());
+    on(r, 'contextmenu', e => e.preventDefault());
+  }
+
+  _resetHud() {
+    const r = this.root;
+    r.classList.remove('aiming', 'spectating', 'dead', 'practice', 'recording');
+    if (this.practice) r.classList.add('practice');
+    $(r, '#down-overlay').hidden = true;
+    $(r, '#end-overlay').hidden = true;
+    $(r, '#countdown').hidden = true;
+    $(r, '#feed').innerHTML = '';
+    $(r, '#dmg-layer').innerHTML = '';
+    this.debugCanvas.hidden = true;
+    this._updateHp();
+    this._updateAmmo();
+    this._renderPlayers();
+    this._setTimer(this.practice ? null : CONFIG.MATCH_SECONDS * 1000);
+    this._banner(this.practice ? 'PRACTICE — POINT AT A PERSON' : '', this.practice ? 3000 : 0);
+  }
+
+  setRoster(list) {
+    for (const p of list) {
+      const prev = this.players.get(p.id) || { hp: CONFIG.MAX_HP, alive: true, kills: 0, connected: true };
+      this.players.set(p.id, { ...prev, ...p });
+    }
+    for (const id of [...this.players.keys()]) if (!list.find(p => p.id === id)) this.players.delete(id);
+    if (this.root) this._renderPlayers();
+  }
+
+  name(id) {
+    const p = this.players.get(id);
+    return p ? p.name : 'Someone';
+  }
+
+  /* ---------- network messages ---------- */
+
+  handle(msg) {
+    switch (msg.t) {
+      case 'roster': this.setRoster(msg.players); break;
+      case 'start': this._onStart(msg); break;
+      case 'state': this._onState(msg); break;
+      case 'hurt': this._onHurt(msg); break;
+      case 'hitok': this._onHitOk(msg); break;
+      case 'feed': this._onFeed(msg); break;
+      case 'end': this._onEnd(msg); break;
+    }
+  }
+
+  _onStart(msg) {
+    const now = performance.now();
+    this.startLocal = now + msg.countdownMs;
+    this.endLocal = this.startLocal + msg.durationMs;
+    this.phase = msg.countdownMs > 0 ? 'countdown' : 'playing';
+  }
+
+  _onState(msg) {
+    for (const s of msg.players) {
+      const p = this.players.get(s.id);
+      if (p) Object.assign(p, s);
+    }
+    const mine = this.players.get(this.me);
+    if (mine) {
+      this.hp = mine.hp;
+      if (!mine.alive && this.alive) this._goDown(null);
+    }
+    const now = performance.now();
+    if (msg.phase === 'playing' || msg.phase === 'countdown') {
+      this.endLocal = now + msg.untilStartMs + msg.remainingMs;
+      this.startLocal = now + msg.untilStartMs;
+      if (msg.phase === 'playing' && this.phase === 'countdown' && msg.untilStartMs === 0) this.phase = 'playing';
+    }
+    this._updateHp();
+    this._renderPlayers();
+  }
+
+  _onHurt(msg) {
+    this.hp = msg.hp;
+    this.hurtAt = performance.now();
+    const v = $(this.root, '#vignette');
+    v.classList.remove('flash');
+    void v.offsetWidth;
+    v.classList.add('flash');
+    sound.hurt();
+    vibrate(msg.part === 'head' ? [120, 40, 120] : 70);
+    this._banner(`HIT BY ${this.name(msg.by).toUpperCase()} · ${PART_LABEL[msg.part]} −${msg.dmg}`, 1200);
+    this._updateHp();
+    if (msg.hp <= 0) this._goDown(msg.by);
+  }
+
+  _onHitOk(msg) {
+    this._floater(msg.dmg, msg.part);
+    if (msg.part === 'head') sound.headshot(); else sound.hit();
+    if (msg.kill) {
+      this._banner(`YOU DOWNED ${this.name(msg.target).toUpperCase()}`, 2000);
+      vibrate([40, 30, 40]);
+    }
+    const p = this.players.get(msg.target);
+    if (p) { p.hp = msg.hp; if (msg.kill) p.alive = false; this._renderPlayers(); }
+  }
+
+  _onFeed(msg) {
+    let text;
+    if (msg.kind === 'left') text = `<b>${esc(this.name(msg.victim))}</b> left the match`;
+    else {
+      const verb = msg.kind === 'headshot' ? 'HEADSHOT' : 'DOWNED';
+      text = `<b>${esc(this.name(msg.by))}</b> ${verb} <b>${esc(this.name(msg.victim))}</b>`;
+    }
+    const feed = $(this.root, '#feed');
+    const item = document.createElement('div');
+    item.className = 'feed-item';
+    item.innerHTML = text;
+    feed.prepend(item);
+    while (feed.children.length > 4) feed.lastChild.remove();
+    this.feedItems.unshift({ text: item.textContent, t: performance.now() });
+    this.feedItems.length = Math.min(this.feedItems.length, 4);
+    setTimeout(() => item.classList.add('fade'), 5000);
+    setTimeout(() => item.remove(), 6000);
+  }
+
+  _goDown(by) {
+    if (!this.alive) return;
+    this.alive = false;
+    this.firing = false;
+    this.setAiming(false);
+    sound.down();
+    vibrate([200, 80, 300]);
+    this.root.classList.add('dead');
+    const o = $(this.root, '#down-overlay');
+    $(o, '#down-by').textContent = by ? `Tagged by ${this.name(by)}` : 'You are out';
+    o.hidden = false;
+  }
+
+  _onEnd(msg) {
+    this.ended = true;
+    this.phase = 'ended';
+    this.firing = false;
+    this.setAiming(false);
+    $(this.root, '#down-overlay').hidden = true;
+    const iWon = msg.winners.includes(this.me);
+    if (iWon) sound.win();
+    const o = $(this.root, '#end-overlay');
+    let title;
+    if (msg.winners.length === 1) title = iWon ? 'YOU WIN!' : `${this.name(msg.winners[0]).toUpperCase()} WINS`;
+    else if (msg.winners.length > 1) title = iWon ? "IT'S A DRAW — YOU SHARE THE WIN" : 'DRAW';
+    else title = 'NO WINNER';
+    $(o, '#end-title').textContent = title;
+    $(o, '#end-reason').textContent = msg.reason === 'time' ? 'Time is up — highest health wins' : 'Last player standing';
+    const rows = msg.standings.map((s, i) => `
+      <tr class="${s.id === this.me ? 'me' : ''}">
+        <td>${i + 1}</td>
+        <td><span class="dot" style="background:${this._color(s.id)}"></span>${esc(s.name)}</td>
+        <td>${s.hp}</td><td>${s.kills}</td><td>${s.damage}</td><td>${s.headshots}</td>
+      </tr>`).join('');
+    $(o, '#end-table tbody').innerHTML = rows;
+    const host = this.session && this.session.isHost;
+    $(o, '#play-again-btn').hidden = !host;
+    $(o, '#end-wait').hidden = !!host;
+    o.hidden = false;
+  }
+
+  _color(id) {
+    const p = this.players.get(id);
+    return p && p.rgb ? rgbCss(p.rgb) : '#888';
+  }
+
+  /* ---------- weapon ---------- */
+
+  setAiming(on) {
+    this.aiming = !!on && this.alive && !this.ended;
+    this.root.classList.toggle('aiming', this.aiming);
+    this.video.style.transform = this.aiming ? `scale(${CONFIG.AIM_ZOOM})` : '';
+  }
+
+  canShoot() {
+    return this.alive && !this.ended && this.phase === 'playing';
+  }
+
+  shoot(now) {
+    if (!this.canShoot() || this.reloading) return;
+    if (this.ammo <= 0) { sound.empty(); this.startReload(); return; }
+    this.lastShot = now;
+    this.ammo--;
+    sound.shot();
+    this._kick();
+    this._updateAmmo();
+
+    const t = this.target;
+    if (t && t.part) {
+      this._hitmarker(t.part === 'head');
+      if (this.practice) {
+        this._floater(CONFIG.DAMAGE[t.part], t.part);
+        if (t.part === 'head') sound.headshot(); else sound.hit();
+      } else if (t.id) {
+        this.session.send({ t: 'hit', target: t.id, part: t.part });
+      } else if (now - this.hintAt > 1500) {
+        this.hintAt = now;
+        this._banner('SHIRT NOT RECOGNISED — GET CLOSER OR AIM AT THEIR CHEST', 1500);
+      }
+    }
+    if (this.ammo === 0) this.startReload();
+  }
+
+  startReload() {
+    if (this.reloading || this.ammo === CONFIG.MAG_SIZE || !this.alive || this.ended) return;
+    this.reloading = true;
+    this.root.classList.add('reloading');
+    sound.reload();
+    this._banner('RELOADING…', CONFIG.RELOAD_MS);
+    this.reloadTimer = setTimeout(() => {
+      this.reloading = false;
+      this.ammo = CONFIG.MAG_SIZE;
+      this.root.classList.remove('reloading');
+      this._updateAmmo();
+    }, CONFIG.RELOAD_MS);
+  }
+
+  _kick() {
+    const gun = $(this.root, '#gun-wrap');
+    gun.classList.remove('kick');
+    void gun.offsetWidth;
+    gun.classList.add('kick');
+    const flash = $(this.root, '#muzzle');
+    flash.classList.remove('show');
+    void flash.offsetWidth;
+    flash.classList.add('show');
+  }
+
+  /* ---------- detection ---------- */
+
+  _opponents() {
+    const out = [];
+    for (const p of this.players.values()) {
+      if (p.id !== this.me && p.alive !== false && p.lab) out.push({ id: p.id, lab: p.lab });
+    }
+    return out;
+  }
+
+  _detect(now) {
+    if (!this.detector) return;
+    const poses = this.detector.detect(this.video);
+    if (!poses) return;
+    const vw = this.video.videoWidth, vh = this.video.videoHeight;
+    const frame = poses.length ? this.sampler.grab(this.video) : null;
+
+    const bodies = [];
+    for (const lm of poses) {
+      const geom = bodyGeometry(lm, vw, vh);
+      if (!geom) continue;
+      const color = frame ? torsoColor(geom, frame, vw, vh) : null;
+      bodies.push({ geom, color, id: null, dist: null });
+    }
+
+    if (this.practice) {
+      for (const b of bodies) b.id = 'practice';
+    } else {
+      const cands = this._opponents();
+      const claims = [];
+      bodies.forEach((b, i) => {
+        if (!b.color) return;
+        const m = matchColor(b.color.lab, cands, CONFIG.COLOR_MATCH_MAX);
+        if (m) claims.push({ i, id: m.id, dist: m.dist });
+      });
+      claims.sort((a, b) => a.dist - b.dist);
+      const used = new Set();
+      for (const c of claims) {
+        if (used.has(c.id) || bodies[c.i].id) continue;
+        bodies[c.i].id = c.id;
+        bodies[c.i].dist = c.dist;
+        used.add(c.id);
+      }
+      // Keep identity for a moment when the shirt colour can't be read (turning, shadows).
+      for (const b of bodies) {
+        if (b.id) continue;
+        let best = null;
+        for (const [id, tr] of this.tracks) {
+          if (used.has(id) || now - tr.t > CONFIG.TRACK_KEEP_MS) continue;
+          const d = Math.hypot(tr.x - b.geom.centroid.x, tr.y - b.geom.centroid.y);
+          if (d < Math.max(tr.scale, b.geom.scale) * 1.5 && (!best || d < best.d)) best = { id, d };
+        }
+        if (best) { b.id = best.id; used.add(best.id); }
+      }
+      for (const b of bodies) {
+        if (b.id) this.tracks.set(b.id, { x: b.geom.centroid.x, y: b.geom.centroid.y, scale: b.geom.scale, t: now });
+      }
+    }
+    this.bodies = bodies;
+    this.vw = vw;
+    this.vh = vh;
+  }
+
+  _updateTarget() {
+    const cx = (this.vw || 0) / 2, cy = (this.vh || 0) / 2;
+    let found = null;
+    for (const b of this.bodies) {
+      const part = hitPart(b.geom, cx, cy);
+      if (part && (!found || b.geom.scale > found.body.geom.scale)) found = { body: b, part };
+    }
+    this.target = found ? { id: found.body.id, part: found.part, body: found.body } : null;
+
+    const label = $(this.root, '#target-label');
+    const cross = $(this.root, '#crosshair');
+    if (!found || !this.alive) {
+      label.hidden = true;
+      cross.classList.remove('on-target', 'on-unknown');
+      return;
+    }
+    label.hidden = false;
+    if (this.practice) {
+      const sw = found.body.color ? `<span class="dot" style="background:${rgbCss(found.body.color.rgb)}"></span>` : '';
+      label.innerHTML = `${sw}PERSON · ${PART_LABEL[found.part]}`;
+      cross.classList.add('on-target');
+      cross.classList.remove('on-unknown');
+    } else if (found.body.id) {
+      label.innerHTML = `<span class="dot" style="background:${this._color(found.body.id)}"></span>${esc(this.name(found.body.id))} · ${PART_LABEL[found.part]}`;
+      cross.classList.add('on-target');
+      cross.classList.remove('on-unknown');
+    } else {
+      label.innerHTML = '? UNKNOWN SHIRT';
+      cross.classList.add('on-unknown');
+      cross.classList.remove('on-target');
+    }
+  }
+
+  /* ---------- main loop ---------- */
+
+  _loop(t) {
+    if (this.destroyed) return;
+    const now = performance.now();
+
+    if (this.detector && now - this.lastDetect >= CONFIG.DETECT_INTERVAL_MS) {
+      this.lastDetect = now;
+      try { this._detect(now); } catch (e) { console.warn(e); }
+    }
+    this._updateTarget();
+
+    if (!this.practice && !this.ended) this._tickClock(now);
+    if (this.firing && now - this.lastShot >= CONFIG.FIRE_INTERVAL_MS) this.shoot(now);
+    if (this.debug) this._drawDebug();
+    this.recorder.frame(now);
+
+    this.raf = requestAnimationFrame(tt => this._loop(tt));
+  }
+
+  _tickClock(now) {
+    const cd = $(this.root, '#countdown');
+    if (now < this.startLocal) {
+      const left = Math.ceil((this.startLocal - now) / 1000);
+      cd.hidden = false;
+      if (left !== this.countdownShown) {
+        this.countdownShown = left;
+        cd.textContent = left;
+        sound.beep(false);
+      }
+      this._setTimer(this.endLocal - this.startLocal);
+      return;
+    }
+    if (this.countdownShown !== 0) {
+      this.countdownShown = 0;
+      cd.textContent = 'GO!';
+      cd.hidden = false;
+      sound.beep(true);
+      setTimeout(() => { cd.hidden = true; }, 700);
+    }
+    this.phase = 'playing';
+    this._setTimer(Math.max(0, this.endLocal - now));
+  }
+
+  /* ---------- HUD ---------- */
+
+  _setTimer(ms) {
+    const el = $(this.root, '#timer');
+    if (ms === null) { el.textContent = 'PRACTICE'; return; }
+    const s = Math.ceil(ms / 1000);
+    el.textContent = `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+    el.classList.toggle('low', s <= 30);
+  }
+
+  _updateHp() {
+    const r = this.root;
+    const frac = Math.max(0, this.hp) / CONFIG.MAX_HP;
+    $(r, '#hp-fill').style.height = `${frac * 100}%`;
+    $(r, '#hp-fill').classList.toggle('low', frac <= 0.3);
+    $(r, '#hp-num').textContent = Math.max(0, this.hp);
+  }
+
+  _updateAmmo() {
+    const r = this.root;
+    $(r, '#ammo-num').textContent = this.ammo;
+    $(r, '#ammo-fill').style.height = `${(this.ammo / CONFIG.MAG_SIZE) * 100}%`;
+    const low = this.ammo <= 5;
+    $(r, '#ammo-box').classList.toggle('low', low);
+    $(r, '#low-ammo').hidden = !(low && this.ammo > 0 && !this.reloading);
+  }
+
+  _renderPlayers() {
+    const bar = $(this.root, '#players-bar');
+    if (this.practice) { bar.innerHTML = ''; return; }
+    bar.innerHTML = [...this.players.values()].map(p => {
+      const frac = Math.max(0, p.hp ?? CONFIG.MAX_HP) / CONFIG.MAX_HP;
+      const cls = ['chip', p.id === this.me ? 'me' : '', p.alive === false ? 'out' : '', p.connected === false ? 'offline' : ''].join(' ');
+      return `<div class="${cls}">
+        <span class="dot" style="background:${p.rgb ? rgbCss(p.rgb) : '#888'}"></span>
+        <span class="chip-name">${p.id === this.me ? 'YOU' : esc(p.name)}</span>
+        <span class="chip-hp"><i style="width:${frac * 100}%"></i></span>
+      </div>`;
+    }).join('');
+  }
+
+  _banner(text, ms) {
+    const b = $(this.root, '#banner');
+    clearTimeout(this._bannerTimer);
+    if (!text) { b.hidden = true; return; }
+    b.textContent = text;
+    b.hidden = false;
+    this._bannerTimer = setTimeout(() => { b.hidden = true; }, ms);
+  }
+
+  _hitmarker(head) {
+    const h = $(this.root, '#hitmarker');
+    h.classList.remove('show', 'head');
+    void h.offsetWidth;
+    h.classList.add('show');
+    if (head) h.classList.add('head');
+  }
+
+  _floater(dmg, part) {
+    const layer = $(this.root, '#dmg-layer');
+    const el = document.createElement('div');
+    el.className = 'dmg' + (part === 'head' ? ' head' : '');
+    el.textContent = dmg;
+    const dx = 30 + Math.random() * 50, dy = -20 - Math.random() * 40;
+    el.style.left = `calc(50% + ${dx}px)`;
+    el.style.top = `calc(50% + ${dy}px)`;
+    layer.appendChild(el);
+    setTimeout(() => el.remove(), 900);
+    this.floaters.push({ text: String(dmg), head: part === 'head', dx, dy, t: performance.now() });
+    if (this.floaters.length > 12) this.floaters.shift();
+  }
+
+  _drawDebug() {
+    const c = this.debugCanvas;
+    const W = c.clientWidth, H = c.clientHeight;
+    if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+    const ctx = c.getContext('2d');
+    ctx.clearRect(0, 0, W, H);
+    if (!this.vw) return;
+    const s = Math.max(W / this.vw, H / this.vh) * (this.aiming ? CONFIG.AIM_ZOOM : 1);
+    const X = x => (x - this.vw / 2) * s + W / 2;
+    const Y = y => (y - this.vh / 2) * s + H / 2;
+    for (const b of this.bodies) {
+      const g = b.geom;
+      const col = b.id && !this.practice ? this._color(b.id) : '#0f0';
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(X(g.head.c.x), Y(g.head.c.y), g.head.r * s, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      g.torso.forEach((p, i) => (i ? ctx.lineTo(X(p.x), Y(p.y)) : ctx.moveTo(X(p.x), Y(p.y))));
+      ctx.closePath();
+      ctx.stroke();
+      for (const sg of [...g.arms, ...g.legs]) {
+        ctx.lineWidth = Math.max(2, sg.r * 2 * s);
+        ctx.globalAlpha = 0.35;
+        ctx.beginPath();
+        ctx.moveTo(X(sg.a.x), Y(sg.a.y));
+        ctx.lineTo(X(sg.b.x), Y(sg.b.y));
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+      if (b.color) {
+        ctx.fillStyle = rgbCss(b.color.rgb);
+        ctx.fillRect(X(g.centroid.x) - 12, Y(g.centroid.y) - 12, 24, 24);
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(X(g.centroid.x) - 12, Y(g.centroid.y) - 12, 24, 24);
+      }
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 14px system-ui, sans-serif';
+      const label = this.practice ? 'person' : (b.id ? `${this.name(b.id)}${b.dist != null ? ' (' + b.dist.toFixed(0) + ')' : ''}` : 'unknown');
+      ctx.fillText(label, X(g.head.c.x) - 30, Y(g.head.c.y) - g.head.r * s - 6);
+    }
+  }
+
+  /* ---------- leaving ---------- */
+
+  _leaveTap() {
+    const now = performance.now();
+    if (this.practice || this.ended || !this.alive || now - this.leaveArmed < 2500) { this.leave(); return; }
+    this.leaveArmed = now;
+    this._banner('TAP AGAIN TO LEAVE THE MATCH', 2500);
+  }
+
+  leave() {
+    if (this.session && !this.ended && this.alive) this.session.send({ t: 'leave' });
+    this.onLeave && this.onLeave();
+  }
+
+  destroy() {
+    this.destroyed = true;
+    cancelAnimationFrame(this.raf);
+    clearTimeout(this.reloadTimer);
+    clearTimeout(this._bannerTimer);
+    this.recorder.stop();
+    for (const [el, ev, fn, opts] of this._handlers) el.removeEventListener(ev, fn, opts);
+    this.root.classList.remove('reloading');
+    this.camera.views.delete(this.video);
+    this.video.srcObject = null;
+    this.video.style.transform = '';
+  }
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}

@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0d0f12">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Clashroom — One room. Multiple rivals. One winner.</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/logo-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="css/style.css">
+  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js"></script>
+</head>
+<body>
+
+<!-- Safety rules (first launch) -->
+<section id="screen-safety" class="screen panel-screen">
+  <div class="panel">
+    <img class="logo-img" src="icons/logo.jpg" alt="Clashroom — One room. Multiple rivals. One winner.">
+    <h2>Before you play</h2>
+    <ul class="rules">
+      <li>Play only indoors or on private ground — <b>never in streets or public places</b>. Someone pointing a phone "gun" at people can be mistaken for real danger.</li>
+      <li>Everyone in the play area must be playing and agree to it.</li>
+      <li>Watch out for stairs, furniture, roads and water while you move.</li>
+      <li>Every player wears a <b>different, plain-coloured shirt</b> (red, blue, green, yellow…).</li>
+    </ul>
+    <label class="check"><input type="checkbox" id="safety-agree"> We understand and agree</label>
+    <button id="safety-continue" class="btn primary" disabled>Continue</button>
+  </div>
+</section>
+
+<!-- Profile -->
+<section id="screen-profile" class="screen panel-screen" hidden>
+  <div class="panel">
+    <h2>Your player</h2>
+    <label class="field">
+      <span>Name</span>
+      <input id="profile-name" maxlength="16" autocomplete="off" placeholder="Your name">
+    </label>
+    <div class="shirt-row">
+      <div id="profile-thumb" class="thumb empty">No shirt yet</div>
+      <div>
+        <div class="muted">Your shirt colour</div>
+        <div id="profile-swatch" class="swatch"></div>
+        <button id="profile-scan" class="btn">Scan my shirt</button>
+      </div>
+    </div>
+    <p class="muted small">Point the camera at the shirt you are wearing (a friend can do it, or use the front camera). Fill the box with the shirt only.</p>
+    <button id="profile-save" class="btn primary" disabled>Save</button>
+  </div>
+</section>
+
+<!-- Shirt scanner -->
+<section id="screen-scan" class="screen" hidden>
+  <video id="scan-video" class="cam" playsinline muted autoplay></video>
+  <div class="scan-box"></div>
+  <div class="scan-hint">Fill the box with your shirt</div>
+  <div class="scan-result" id="scan-result" hidden>
+    <img id="scan-photo" alt="">
+    <div id="scan-swatch" class="swatch big"></div>
+  </div>
+  <div class="scan-actions">
+    <button id="scan-cancel" class="btn">Cancel</button>
+    <button id="scan-flip" class="btn">Flip camera</button>
+    <button id="scan-capture" class="btn primary">Capture</button>
+    <button id="scan-retake" class="btn" hidden>Retake</button>
+    <button id="scan-use" class="btn primary" hidden>Use this colour</button>
+  </div>
+</section>
+
+<!-- Home -->
+<section id="screen-home" class="screen panel-screen" hidden>
+  <div class="panel">
+    <img class="logo-img" src="icons/logo.jpg" alt="Clashroom — One room. Multiple rivals. One winner.">
+    <div class="me-card">
+      <div id="home-thumb" class="thumb small"></div>
+      <div class="me-info">
+        <div id="home-name" class="me-name"></div>
+        <div id="home-swatch" class="swatch"></div>
+      </div>
+      <button id="home-edit" class="btn small">Edit</button>
+    </div>
+    <button id="home-create" class="btn primary">Create room</button>
+    <div class="join-row">
+      <input id="home-code" maxlength="5" placeholder="CODE" autocomplete="off" autocapitalize="characters" spellcheck="false">
+      <button id="home-join" class="btn">Join</button>
+    </div>
+    <button id="home-practice" class="btn ghost">Practice (one phone)</button>
+    <div id="detector-status" class="muted small">Loading body detector…</div>
+  </div>
+</section>
+
+<!-- Lobby -->
+<section id="screen-lobby" class="screen panel-screen" hidden>
+  <div class="panel wide">
+    <div class="lobby-head">
+      <div>
+        <div class="muted">Room code</div>
+        <div id="lobby-code" class="code" title="Tap to copy"></div>
+      </div>
+      <button id="lobby-leave" class="btn small">Leave</button>
+    </div>
+    <div id="lobby-players" class="lobby-players"></div>
+    <div id="lobby-warning" class="warning" hidden></div>
+    <div id="lobby-status" class="muted"></div>
+    <button id="lobby-start" class="btn primary" hidden>Start match</button>
+    <div id="lobby-detector" class="muted small"></div>
+  </div>
+</section>
+
+<!-- Game -->
+<section id="screen-game" class="screen" hidden>
+  <video id="game-video" class="cam" playsinline muted autoplay></video>
+  <canvas id="debug-canvas" hidden></canvas>
+  <div id="vignette"></div>
+
+  <!-- Red dot sight (shown while aiming) -->
+  <svg id="sight" viewBox="0 0 400 300" aria-hidden="true">
+    <defs>
+      <radialGradient id="dotglow">
+        <stop offset="0" stop-color="#ff4040" stop-opacity="1"/>
+        <stop offset="1" stop-color="#ff0000" stop-opacity="0"/>
+      </radialGradient>
+    </defs>
+    <path d="M40 20 h320 a20 20 0 0 1 20 20 v220 a20 20 0 0 1 -20 20 h-320 a20 20 0 0 1 -20 -20 v-220 a20 20 0 0 1 20 -20z
+             M70 55 v190 h260 v-190z" fill="#17191c" fill-rule="evenodd"/>
+    <rect x="70" y="55" width="260" height="190" fill="#7fd6ff" opacity="0.06"/>
+    <circle cx="200" cy="150" r="14" fill="url(#dotglow)"/>
+    <circle cx="200" cy="150" r="3.2" fill="#ff2a2a"/>
+    <rect x="150" y="270" width="100" height="30" fill="#17191c"/>
+  </svg>
+
+  <!-- Gun -->
+  <div id="gun-wrap">
+    <svg id="gun" viewBox="0 0 400 300" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <g transform="translate(60 40) rotate(20)">
+        <rect x="-14" y="46" width="22" height="22" rx="3" fill="#1f2125"/>
+        <rect x="4" y="51" width="100" height="12" fill="#2a2d31"/>
+        <rect x="88" y="38" width="128" height="38" rx="6" fill="#383c42"/>
+        <rect x="88" y="38" width="16" height="38" rx="4" fill="#c47a35"/>
+        <rect x="118" y="44" width="80" height="5" rx="2" fill="#2a2d31"/>
+        <rect x="118" y="65" width="80" height="5" rx="2" fill="#2a2d31"/>
+        <path d="M206 30 h126 l8 14 v40 h-148 v-44z" fill="#2f3237"/>
+        <rect x="222" y="6" width="58" height="28" rx="5" fill="#1c1e21"/>
+        <rect x="230" y="11" width="10" height="18" rx="2" fill="#b33" opacity="0.9"/>
+        <rect x="246" y="2" width="20" height="8" rx="2" fill="#1c1e21"/>
+        <path d="M248 84 h36 l12 58 l-34 6z" fill="#26282c"/>
+        <path d="M310 82 h28 l12 58 l-28 4z" fill="#b8742f"/>
+        <path d="M334 36 l70 8 v52 l-70 -12z" fill="#2f3237"/>
+        <rect x="380" y="42" width="24" height="56" rx="4" fill="#c47a35"/>
+        <ellipse cx="150" cy="82" rx="38" ry="20" fill="#202226"/>
+        <ellipse cx="142" cy="76" rx="24" ry="9" fill="#2c2f34"/>
+        <path d="M150 92 l-40 90 h70 l10 -84z" fill="#25282d"/>
+        <ellipse cx="338" cy="116" rx="30" ry="24" fill="#202226"/>
+        <path d="M330 130 l40 80 h80 l-60 -100z" fill="#25282d"/>
+      </g>
+    </svg>
+    <div id="muzzle"></div>
+  </div>
+
+  <div class="hud">
+    <div id="crosshair"><i></i><i></i><i></i><i></i></div>
+    <div id="hitmarker"><i></i><i></i><i></i><i></i></div>
+    <div id="target-label" hidden></div>
+    <div id="dmg-layer"></div>
+
+    <div class="hud-top">
+      <div class="hud-tl">
+        <button id="leave-btn" class="icon-btn" aria-label="Leave">✕</button>
+        <span id="timer">05:00</span>
+        <button id="rec-btn" class="icon-btn rec" aria-label="Record clip"><span></span></button>
+        <button id="debug-btn" class="icon-btn" aria-label="Show detection">◎</button>
+      </div>
+      <div class="hud-center-top">
+        <div id="players-bar"></div>
+        <div id="feed"></div>
+      </div>
+    </div>
+
+    <div id="banner" hidden></div>
+    <div id="low-ammo" hidden>LOW AMMO</div>
+
+    <div class="hud-left">
+      <div class="hp-box">
+        <div id="hp-num">1000</div>
+        <div class="vbar"><div id="hp-fill"></div></div>
+      </div>
+      <button id="aim-btn" class="round-btn">AIM</button>
+    </div>
+
+    <div class="hud-right">
+      <div id="ammo-box" class="ammo-box">
+        <div class="ammo-text"><span id="ammo-num">30</span><small>/30</small></div>
+        <div class="vbar ticks"><div id="ammo-fill"></div></div>
+      </div>
+      <button id="reload-btn" class="icon-btn big" aria-label="Reload">⟳</button>
+      <button id="fire-btn" class="round-btn fire">FIRE</button>
+    </div>
+
+    <div id="countdown" hidden>3</div>
+
+    <div id="down-overlay" class="overlay" hidden>
+      <div class="overlay-card">
+        <h2>YOU'RE DOWN</h2>
+        <p id="down-by"></p>
+        <div class="row">
+          <button id="spectate-btn" class="btn">Spectate</button>
+          <button id="down-leave-btn" class="btn">Leave match</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="end-overlay" class="overlay" hidden>
+      <div class="overlay-card wide">
+        <h2 id="end-title"></h2>
+        <p id="end-reason" class="muted"></p>
+        <table id="end-table">
+          <thead><tr><th>#</th><th>Player</th><th>HP</th><th>Kills</th><th>Damage</th><th>Heads</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div class="row">
+          <button id="play-again-btn" class="btn primary">Back to lobby</button>
+          <span id="end-wait" class="muted">Waiting for the host…</span>
+          <button id="end-leave-btn" class="btn">Leave</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="rotate-hint">Turn your phone sideways for the best view</div>
+</section>
+
+<div id="toast" hidden></div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
