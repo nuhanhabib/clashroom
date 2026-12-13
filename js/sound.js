@@ -4,7 +4,6 @@ class SoundBoard {
   constructor() {
     this.ctx = null;
     this.master = null;
-    this.recordDest = null;
     this.noise = null;
   }
 
@@ -22,16 +21,6 @@ class SoundBoard {
       for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
     }
     if (this.ctx.state === 'suspended') this.ctx.resume();
-  }
-
-  // A MediaStream of game audio, for the clip recorder.
-  recordStream() {
-    if (!this.ctx) return null;
-    if (!this.recordDest) {
-      this.recordDest = this.ctx.createMediaStreamDestination();
-      this.master.connect(this.recordDest);
-    }
-    return this.recordDest.stream;
   }
 
   _env(node, t, peak, attack, decay) {
@@ -79,8 +68,17 @@ class SoundBoard {
   reload() {
     this._noise(0.05, 3000, 0.4, 0);
     this._tone(900, 0.04, 'square', 0.1, 600, 0.02);
-    this._noise(0.06, 2500, 0.5, 0.9);
-    this._tone(700, 0.05, 'square', 0.12, 1100, 1.6);
+    this._noise(0.06, 2500, 0.5, 0.55);
+    this._tone(700, 0.05, 'square', 0.12, 1100, 1.05);
+  }
+  throw() {
+    this._tone(500, 0.05, 'square', 0.1, 900);
+    this._noise(0.25, 1800, 0.2, 0.02, 2);
+  }
+  boom() {
+    this._noise(1.1, 2600, 1.0);
+    this._tone(70, 0.9, 'sine', 0.9, 28);
+    this._tone(140, 0.4, 'triangle', 0.5, 40);
   }
   hit() { this._tone(1500, 0.06, 'sine', 0.25); }
   headshot() { this._tone(1700, 0.05, 'sine', 0.3); this._tone(2300, 0.08, 'sine', 0.3, null, 0.06); }

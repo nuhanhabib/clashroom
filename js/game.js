@@ -1,11 +1,10 @@
 // One match (or practice session) on this phone: camera, aiming, shooting and HUD.
 import { CONFIG } from './config.js';
-import { FrameSampler, bodyGeometry, hitPart, torsoColor } from './vision.js';
-import { matchColor, rgbCss } from './color.js';
+import { FrameSampler, bodyGeometry, hitTest, torsoColor } from './vision.js';
+import { labDistance, rgbCss } from './color.js';
 import { sound, vibrate } from './sound.js';
-import { ClipRecorder } from './recorder.js';
 
-const PART_LABEL = { head: 'HEAD', torso: 'BODY', arm: 'ARM', leg: 'LEG' };
+const PART_LABEL = { head: 'HEAD', torso: 'BODY', arm: 'ARM', leg: 'LEG', boom: 'BOOM' };
 const $ = (root, sel) => root.querySelector(sel);
 
 export class Match {
@@ -24,6 +23,7 @@ export class Match {
     this.sampler = new FrameSampler(160);
 
     this.players = new Map();
+    this.learned = new Map();   // per-phone adapted shirt colours
     this.setRoster(roster || []);
 
     this.hp = CONFIG.MAX_HP;
@@ -32,9 +32,14 @@ export class Match {
     this.reloading = false;
     this.reloadTimer = null;
     this.firing = false;
+    this.fireStart = 0;
     this.lastShot = 0;
+    this.lastOnTarget = 0;
     this.aiming = false;
     this.debug = false;
+    this.grenades = CONFIG.GRENADES;
+    this.throwing = false;
+    this.grenadeTimer = null;
 
     this.phase = practice ? 'playing' : 'countdown';
     this.startLocal = 0;
@@ -45,18 +50,16 @@ export class Match {
     this.tracks = new Map();
     this.lastDetect = 0;
     this.target = null;
-    this.floaters = [];
-    this.feedItems = [];
-    this.hurtAt = 0;
+    this.sticky = null;
+    this.combo = { total: 0, t: 0, head: false };
     this.leaveArmed = 0;
     this.hintAt = 0;
     this.ended = false;
 
-    this.recorder = new ClipRecorder(this);
     this._bind();
     this.camera.attach(this.video);
     this._resetHud();
-    this.raf = requestAnimationFrame(t => this._loop(t));
+    this.raf = requestAnimationFrame(() => this._loop());
   }
 
   /* ---------- setup ---------- */
@@ -67,7 +70,13 @@ export class Match {
     const on = (el, ev, fn, opts) => { el.addEventListener(ev, fn, opts); this._handlers.push([el, ev, fn, opts]); };
 
     const fire = $(r, '#fire-btn');
-    on(fire, 'pointerdown', e => { e.preventDefault(); sound.unlock(); this.firing = true; fire.classList.add('pressed'); });
+    on(fire, 'pointerdown', e => {
+      e.preventDefault();
+      sound.unlock();
+      this.firing = true;
+      this.fireStart = performance.now();
+      fire.classList.add('pressed');
+    });
     const stop = () => { this.firing = false; fire.classList.remove('pressed'); };
     on(fire, 'pointerup', stop);
     on(fire, 'pointercancel', stop);
@@ -75,9 +84,9 @@ export class Match {
 
     on($(r, '#aim-btn'), 'click', () => this.setAiming(!this.aiming));
     on($(r, '#reload-btn'), 'click', () => this.startReload());
+    on($(r, '#grenade-btn'), 'click', () => this.throwGrenade());
     on($(r, '#leave-btn'), 'click', () => this._leaveTap());
     on($(r, '#debug-btn'), 'click', () => { this.debug = !this.debug; this.debugCanvas.hidden = !this.debug; });
-    on($(r, '#rec-btn'), 'click', () => this.recorder.toggle());
     on($(r, '#spectate-btn'), 'click', () => { $(r, '#down-overlay').hidden = true; this.root.classList.add('spectating'); });
     on($(r, '#down-leave-btn'), 'click', () => this.leave());
     on($(r, '#end-leave-btn'), 'click', () => this.leave());
@@ -87,16 +96,17 @@ export class Match {
 
   _resetHud() {
     const r = this.root;
-    r.classList.remove('aiming', 'spectating', 'dead', 'practice', 'recording');
+    r.classList.remove('aiming', 'spectating', 'dead', 'practice', 'reloading', 'shake');
     if (this.practice) r.classList.add('practice');
     $(r, '#down-overlay').hidden = true;
     $(r, '#end-overlay').hidden = true;
     $(r, '#countdown').hidden = true;
     $(r, '#feed').innerHTML = '';
-    $(r, '#dmg-layer').innerHTML = '';
+    $(r, '#combo').hidden = true;
     this.debugCanvas.hidden = true;
     this._updateHp();
     this._updateAmmo();
+    this._updateGrenades();
     this._renderPlayers();
     this._setTimer(this.practice ? null : CONFIG.MATCH_SECONDS * 1000);
     this._banner(this.practice ? 'PRACTICE — POINT AT A PERSON' : '', this.practice ? 3000 : 0);
@@ -106,8 +116,12 @@ export class Match {
     for (const p of list) {
       const prev = this.players.get(p.id) || { hp: CONFIG.MAX_HP, alive: true, kills: 0, connected: true };
       this.players.set(p.id, { ...prev, ...p });
+      const l = this.learned.get(p.id);
+      if (p.lab && (!l || labDistance(l.base, p.lab) > 0.01)) this.learned.set(p.id, { base: p.lab.slice(), lab: p.lab.slice() });
     }
-    for (const id of [...this.players.keys()]) if (!list.find(p => p.id === id)) this.players.delete(id);
+    for (const id of [...this.players.keys()]) {
+      if (!list.find(p => p.id === id)) { this.players.delete(id); this.learned.delete(id); }
+    }
     if (this.root) this._renderPlayers();
   }
 
@@ -145,35 +159,42 @@ export class Match {
     const mine = this.players.get(this.me);
     if (mine) {
       this.hp = mine.hp;
+      if (typeof mine.grenades === 'number' && !this.throwing) this.grenades = mine.grenades;
       if (!mine.alive && this.alive) this._goDown(null);
     }
     const now = performance.now();
     if (msg.phase === 'playing' || msg.phase === 'countdown') {
       this.endLocal = now + msg.untilStartMs + msg.remainingMs;
       this.startLocal = now + msg.untilStartMs;
-      if (msg.phase === 'playing' && this.phase === 'countdown' && msg.untilStartMs === 0) this.phase = 'playing';
     }
     this._updateHp();
+    this._updateGrenades();
     this._renderPlayers();
   }
 
   _onHurt(msg) {
     this.hp = msg.hp;
-    this.hurtAt = performance.now();
     const v = $(this.root, '#vignette');
     v.classList.remove('flash');
     void v.offsetWidth;
     v.classList.add('flash');
-    sound.hurt();
-    vibrate(msg.part === 'head' ? [120, 40, 120] : 70);
-    this._banner(`HIT BY ${this.name(msg.by).toUpperCase()} · ${PART_LABEL[msg.part]} −${msg.dmg}`, 1200);
+    if (msg.part === 'boom') {
+      sound.boom();
+      this._shake();
+      vibrate([250, 60, 150]);
+    } else {
+      sound.hurt();
+      vibrate(msg.part === 'head' ? [120, 40, 120] : 70);
+    }
+    this._banner(`HIT BY ${this.name(msg.by).toUpperCase()} · ${PART_LABEL[msg.part] || ''} −${msg.dmg}`, 1200);
     this._updateHp();
     if (msg.hp <= 0) this._goDown(msg.by);
   }
 
   _onHitOk(msg) {
-    this._floater(msg.dmg, msg.part);
-    if (msg.part === 'head') sound.headshot(); else sound.hit();
+    this._addCombo(msg.dmg, msg.part === 'head');
+    if (msg.part === 'head') sound.headshot();
+    else if (msg.part !== 'boom') sound.hit();
     if (msg.kill) {
       this._banner(`YOU DOWNED ${this.name(msg.target).toUpperCase()}`, 2000);
       vibrate([40, 30, 40]);
@@ -186,7 +207,7 @@ export class Match {
     let text;
     if (msg.kind === 'left') text = `<b>${esc(this.name(msg.victim))}</b> left the match`;
     else {
-      const verb = msg.kind === 'headshot' ? 'HEADSHOT' : 'DOWNED';
+      const verb = { headshot: 'HEADSHOT', boom: 'BLEW UP' }[msg.kind] || 'DOWNED';
       text = `<b>${esc(this.name(msg.by))}</b> ${verb} <b>${esc(this.name(msg.victim))}</b>`;
     }
     const feed = $(this.root, '#feed');
@@ -195,8 +216,6 @@ export class Match {
     item.innerHTML = text;
     feed.prepend(item);
     while (feed.children.length > 4) feed.lastChild.remove();
-    this.feedItems.unshift({ text: item.textContent, t: performance.now() });
-    this.feedItems.length = Math.min(this.feedItems.length, 4);
     setTimeout(() => item.classList.add('fade'), 5000);
     setTimeout(() => item.remove(), 6000);
   }
@@ -229,13 +248,12 @@ export class Match {
     else title = 'NO WINNER';
     $(o, '#end-title').textContent = title;
     $(o, '#end-reason').textContent = msg.reason === 'time' ? 'Time is up — highest health wins' : 'Last player standing';
-    const rows = msg.standings.map((s, i) => `
+    $(o, '#end-table tbody').innerHTML = msg.standings.map((s, i) => `
       <tr class="${s.id === this.me ? 'me' : ''}">
         <td>${i + 1}</td>
         <td><span class="dot" style="background:${this._color(s.id)}"></span>${esc(s.name)}</td>
         <td>${s.hp}</td><td>${s.kills}</td><td>${s.damage}</td><td>${s.headshots}</td>
       </tr>`).join('');
-    $(o, '#end-table tbody').innerHTML = rows;
     const host = this.session && this.session.isHost;
     $(o, '#play-again-btn').hidden = !host;
     $(o, '#end-wait').hidden = !!host;
@@ -247,7 +265,7 @@ export class Match {
     return p && p.rgb ? rgbCss(p.rgb) : '#888';
   }
 
-  /* ---------- weapon ---------- */
+  /* ---------- rifle ---------- */
 
   setAiming(on) {
     this.aiming = !!on && this.alive && !this.ended;
@@ -261,25 +279,29 @@ export class Match {
 
   shoot(now) {
     if (!this.canShoot() || this.reloading) return;
-    if (this.ammo <= 0) { sound.empty(); this.startReload(); return; }
+    if (this.ammo <= 0) { this.startReload(); return; }
     this.lastShot = now;
     this.ammo--;
     sound.shot();
     this._kick();
     this._updateAmmo();
 
-    const t = this.target;
+    let t = this.target;
+    if ((!t || !t.part) && this.sticky && now - this.sticky.t < CONFIG.STICKY_TARGET_MS) t = this.sticky;
     if (t && t.part) {
       this._hitmarker(t.part === 'head');
       if (this.practice) {
-        this._floater(CONFIG.DAMAGE[t.part], t.part);
+        this._addCombo(CONFIG.DAMAGE[t.part], t.part === 'head');
         if (t.part === 'head') sound.headshot(); else sound.hit();
       } else if (t.id) {
         this.session.send({ t: 'hit', target: t.id, part: t.part });
       } else if (now - this.hintAt > 1500) {
         this.hintAt = now;
-        this._banner('SHIRT NOT RECOGNISED — GET CLOSER OR AIM AT THEIR CHEST', 1500);
+        this._banner('SHIRT NOT RECOGNISED — AIM AT THEIR CHEST', 1500);
       }
+    } else if (now - this.fireStart > 800 && now - this.lastOnTarget > 800 && now - this.hintAt > 2500) {
+      this.hintAt = now;
+      this._banner('KEEP THE PLAYER IN VIEW', 1500);
     }
     if (this.ammo === 0) this.startReload();
   }
@@ -289,11 +311,19 @@ export class Match {
     this.reloading = true;
     this.root.classList.add('reloading');
     sound.reload();
-    this._banner('RELOADING…', CONFIG.RELOAD_MS);
+    const fill = $(this.root, '#ammo-fill');
+    fill.style.transition = 'none';
+    fill.style.height = `${(this.ammo / CONFIG.MAG_SIZE) * 100}%`;
+    void fill.offsetWidth;
+    fill.style.transition = `height ${CONFIG.RELOAD_MS}ms linear`;
+    fill.style.height = '100%';
+    $(this.root, '#reload-btn').style.setProperty('--reload-ms', `${CONFIG.RELOAD_MS}ms`);
+    $(this.root, '#low-ammo').hidden = true;
     this.reloadTimer = setTimeout(() => {
       this.reloading = false;
       this.ammo = CONFIG.MAG_SIZE;
       this.root.classList.remove('reloading');
+      fill.style.transition = '';
       this._updateAmmo();
     }, CONFIG.RELOAD_MS);
   }
@@ -309,14 +339,105 @@ export class Match {
     flash.classList.add('show');
   }
 
+  /* ---------- grenade ---------- */
+
+  throwGrenade() {
+    if (!this.canShoot() || this.throwing || this.grenades <= 0) return;
+    sound.unlock();
+    this.throwing = true;
+    this.grenades -= 1;
+    this._updateGrenades();
+    sound.throw();
+    const g = $(this.root, '#grenade-fly');
+    g.style.setProperty('--fuse', `${CONFIG.GRENADE_FUSE_MS}ms`);
+    g.classList.remove('fly');
+    void g.offsetWidth;
+    g.classList.add('fly');
+    this.grenadeTimer = setTimeout(() => this._explode(), CONFIG.GRENADE_FUSE_MS);
+  }
+
+  // Damage everyone identified near the centre of the screen at the moment of the blast.
+  _explode() {
+    this.throwing = false;
+    const g = $(this.root, '#grenade-fly');
+    g.classList.remove('fly');
+    const fx = $(this.root, '#boom-fx');
+    fx.classList.remove('go');
+    void fx.offsetWidth;
+    fx.classList.add('go');
+    sound.boom();
+    this._shake();
+    vibrate([60, 30, 120]);
+    if (this.ended) return;
+
+    const hits = [];
+    if (this.vw) {
+      const cx = this.vw / 2, cy = this.vh / 2;
+      const shown = this.vw / (this.aiming ? CONFIG.AIM_ZOOM : 1);
+      const radius = CONFIG.GRENADE_RADIUS * shown;
+      const seen = new Set();
+      for (const b of this.bodies) {
+        if (!b.id || seen.has(b.id)) continue;
+        const c = b.geom.centroid;
+        const d = Math.max(0, Math.hypot(c.x - cx, c.y - cy) - b.geom.scale * 0.5);
+        if (d > radius) continue;
+        seen.add(b.id);
+        const k = 1 - d / radius;
+        const dmg = Math.round(CONFIG.GRENADE_MIN_DMG + (CONFIG.GRENADE_MAX_DMG - CONFIG.GRENADE_MIN_DMG) * k);
+        hits.push({ target: b.id, dmg });
+      }
+    }
+    if (this.practice) {
+      for (const h of hits) this._addCombo(h.dmg, false);
+    } else if (this.session) {
+      this.session.send({ t: 'boom', hits });
+    }
+  }
+
+  _updateGrenades() {
+    const btn = $(this.root, '#grenade-btn');
+    $(this.root, '#grenade-count').textContent = this.grenades;
+    btn.classList.toggle('empty', this.grenades <= 0);
+  }
+
+  _shake() {
+    this.root.classList.remove('shake');
+    void this.root.offsetWidth;
+    this.root.classList.add('shake');
+  }
+
   /* ---------- detection ---------- */
 
   _opponents() {
     const out = [];
     for (const p of this.players.values()) {
-      if (p.id !== this.me && p.alive !== false && p.lab) out.push({ id: p.id, lab: p.lab });
+      if (p.id === this.me || p.alive === false) continue;
+      const l = this.learned.get(p.id);
+      if (l) out.push({ id: p.id, base: l.base, lab: l.lab });
     }
     return out;
+  }
+
+  // Best colour match: compares with both the scanned colour and the colour this
+  // phone has learned for that shirt, and requires a clear winner.
+  _matchColor(lab, cands) {
+    let best = null, second = Infinity;
+    for (const c of cands) {
+      const d = Math.min(labDistance(lab, c.lab), labDistance(lab, c.base));
+      if (!best || d < best.dist) { if (best) second = Math.min(second, best.dist); best = { id: c.id, dist: d }; }
+      else second = Math.min(second, d);
+    }
+    if (!best || best.dist > CONFIG.COLOR_MATCH_MAX) return null;
+    if (second - best.dist < CONFIG.COLOR_MARGIN) return null;
+    return best;
+  }
+
+  _learn(id, lab) {
+    const l = this.learned.get(id);
+    if (!l) return;
+    const k = CONFIG.COLOR_LEARN;
+    const next = l.lab.map((v, i) => v + (lab[i] - v) * k);
+    if (labDistance(next, l.base) < CONFIG.COLOR_MATCH_MAX) l.lab = next;
   }
 
   _detect(now) {
@@ -341,7 +462,7 @@ export class Match {
       const claims = [];
       bodies.forEach((b, i) => {
         if (!b.color) return;
-        const m = matchColor(b.color.lab, cands, CONFIG.COLOR_MATCH_MAX);
+        const m = this._matchColor(b.color.lab, cands);
         if (m) claims.push({ i, id: m.id, dist: m.dist });
       });
       claims.sort((a, b) => a.dist - b.dist);
@@ -351,8 +472,9 @@ export class Match {
         bodies[c.i].id = c.id;
         bodies[c.i].dist = c.dist;
         used.add(c.id);
+        if (c.dist < CONFIG.COLOR_MATCH_MAX * 0.6) this._learn(c.id, bodies[c.i].color.lab);
       }
-      // Keep identity for a moment when the shirt colour can't be read (turning, shadows).
+      // Keep identity for a moment when the shirt can't be read (turning, shadows).
       for (const b of bodies) {
         if (b.id) continue;
         let best = null;
@@ -363,6 +485,14 @@ export class Match {
         }
         if (best) { b.id = best.id; used.add(best.id); }
       }
+      // Only one opponent left: anyone in view must be them.
+      if (cands.length === 1) {
+        const only = cands[0].id;
+        if (!used.has(only)) {
+          const b = bodies.filter(x => !x.id).sort((a, c) => c.geom.scale - a.geom.scale)[0];
+          if (b) b.id = only;
+        }
+      }
       for (const b of bodies) {
         if (b.id) this.tracks.set(b.id, { x: b.geom.centroid.x, y: b.geom.centroid.y, scale: b.geom.scale, t: now });
       }
@@ -372,14 +502,22 @@ export class Match {
     this.vh = vh;
   }
 
-  _updateTarget() {
+  _updateTarget(now) {
     const cx = (this.vw || 0) / 2, cy = (this.vh || 0) / 2;
     let found = null;
     for (const b of this.bodies) {
-      const part = hitPart(b.geom, cx, cy);
-      if (part && (!found || b.geom.scale > found.body.geom.scale)) found = { body: b, part };
+      const h = hitTest(b.geom, cx, cy, CONFIG.AIM_ASSIST, CONFIG.HEAD_ASSIST);
+      if (!h) continue;
+      const better = !found ||
+        (h.excess <= 0 && found.excess > 0) ||
+        ((h.excess <= 0) === (found.excess <= 0) && (h.excess <= 0 ? b.geom.scale > found.body.geom.scale : h.excess < found.excess));
+      if (better) found = { body: b, part: h.part, excess: h.excess };
     }
     this.target = found ? { id: found.body.id, part: found.part, body: found.body } : null;
+    if (found && (found.body.id || this.practice)) {
+      this.lastOnTarget = now;
+      this.sticky = { id: found.body.id, part: found.part, t: now };
+    }
 
     const label = $(this.root, '#target-label');
     const cross = $(this.root, '#crosshair');
@@ -407,7 +545,7 @@ export class Match {
 
   /* ---------- main loop ---------- */
 
-  _loop(t) {
+  _loop() {
     if (this.destroyed) return;
     const now = performance.now();
 
@@ -415,14 +553,17 @@ export class Match {
       this.lastDetect = now;
       try { this._detect(now); } catch (e) { console.warn(e); }
     }
-    this._updateTarget();
+    this._updateTarget(now);
 
     if (!this.practice && !this.ended) this._tickClock(now);
     if (this.firing && now - this.lastShot >= CONFIG.FIRE_INTERVAL_MS) this.shoot(now);
+    if (this.combo.total && now - this.combo.t > 1400) {
+      this.combo.total = 0;
+      $(this.root, '#combo').hidden = true;
+    }
     if (this.debug) this._drawDebug();
-    this.recorder.frame(now);
 
-    this.raf = requestAnimationFrame(tt => this._loop(tt));
+    this.raf = requestAnimationFrame(() => this._loop());
   }
 
   _tickClock(now) {
@@ -464,13 +605,13 @@ export class Match {
     const frac = Math.max(0, this.hp) / CONFIG.MAX_HP;
     $(r, '#hp-fill').style.height = `${frac * 100}%`;
     $(r, '#hp-fill').classList.toggle('low', frac <= 0.3);
-    $(r, '#hp-num').textContent = Math.max(0, this.hp);
+    $(r, '#hp-num').textContent = Math.max(0, Math.round(this.hp));
   }
 
   _updateAmmo() {
     const r = this.root;
     $(r, '#ammo-num').textContent = this.ammo;
-    $(r, '#ammo-fill').style.height = `${(this.ammo / CONFIG.MAG_SIZE) * 100}%`;
+    if (!this.reloading) $(r, '#ammo-fill').style.height = `${(this.ammo / CONFIG.MAG_SIZE) * 100}%`;
     const low = this.ammo <= 5;
     $(r, '#ammo-box').classList.toggle('low', low);
     $(r, '#low-ammo').hidden = !(low && this.ammo > 0 && !this.reloading);
@@ -507,18 +648,20 @@ export class Match {
     if (head) h.classList.add('head');
   }
 
-  _floater(dmg, part) {
-    const layer = $(this.root, '#dmg-layer');
-    const el = document.createElement('div');
-    el.className = 'dmg' + (part === 'head' ? ' head' : '');
-    el.textContent = dmg;
-    const dx = 30 + Math.random() * 50, dy = -20 - Math.random() * 40;
-    el.style.left = `calc(50% + ${dx}px)`;
-    el.style.top = `calc(50% + ${dy}px)`;
-    layer.appendChild(el);
-    setTimeout(() => el.remove(), 900);
-    this.floaters.push({ text: String(dmg), head: part === 'head', dx, dy, t: performance.now() });
-    if (this.floaters.length > 12) this.floaters.shift();
+  // Damage from hits in quick succession adds up into one growing number.
+  _addCombo(dmg, head) {
+    const now = performance.now();
+    if (now - this.combo.t > 1400) this.combo = { total: 0, t: now, head: false };
+    this.combo.total += dmg;
+    this.combo.t = now;
+    this.combo.head = head;
+    const el = $(this.root, '#combo');
+    el.textContent = this.combo.total;
+    el.classList.toggle('head', head);
+    el.hidden = false;
+    el.classList.remove('pop');
+    void el.offsetWidth;
+    el.classList.add('pop');
   }
 
   _drawDebug() {
@@ -564,6 +707,11 @@ export class Match {
       const label = this.practice ? 'person' : (b.id ? `${this.name(b.id)}${b.dist != null ? ' (' + b.dist.toFixed(0) + ')' : ''}` : 'unknown');
       ctx.fillText(label, X(g.head.c.x) - 30, Y(g.head.c.y) - g.head.r * s - 6);
     }
+    if (this.detector && this.detector.label) {
+      ctx.fillStyle = 'rgba(255,255,255,0.7)';
+      ctx.font = '12px system-ui, sans-serif';
+      ctx.fillText(`model: ${this.detector.label}`, 12, H - 12);
+    }
   }
 
   /* ---------- leaving ---------- */
@@ -584,10 +732,11 @@ export class Match {
     this.destroyed = true;
     cancelAnimationFrame(this.raf);
     clearTimeout(this.reloadTimer);
+    clearTimeout(this.grenadeTimer);
     clearTimeout(this._bannerTimer);
-    this.recorder.stop();
     for (const [el, ev, fn, opts] of this._handlers) el.removeEventListener(ev, fn, opts);
-    this.root.classList.remove('reloading');
+    this.root.classList.remove('reloading', 'shake');
+    $(this.root, '#ammo-fill').style.transition = '';
     this.camera.views.delete(this.video);
     this.video.srcObject = null;
     this.video.style.transform = '';

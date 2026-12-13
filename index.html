@@ -161,17 +161,18 @@
     <div id="muzzle"></div>
   </div>
 
+  <div id="grenade-fly"></div>
+  <div id="boom-fx"></div>
   <div class="hud">
     <div id="crosshair"><i></i><i></i><i></i><i></i></div>
     <div id="hitmarker"><i></i><i></i><i></i><i></i></div>
     <div id="target-label" hidden></div>
-    <div id="dmg-layer"></div>
+    <div id="combo" hidden>0</div>
 
     <div class="hud-top">
       <div class="hud-tl">
         <button id="leave-btn" class="icon-btn" aria-label="Leave">✕</button>
         <span id="timer">05:00</span>
-        <button id="rec-btn" class="icon-btn rec" aria-label="Record clip"><span></span></button>
         <button id="debug-btn" class="icon-btn" aria-label="Show detection">◎</button>
       </div>
       <div class="hud-center-top">
@@ -196,7 +197,13 @@
         <div class="ammo-text"><span id="ammo-num">30</span><small>/30</small></div>
         <div class="vbar ticks"><div id="ammo-fill"></div></div>
       </div>
-      <button id="reload-btn" class="icon-btn big" aria-label="Reload">⟳</button>
+      <div class="btn-col">
+        <button id="grenade-btn" class="icon-btn big grenade" aria-label="Throw grenade">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h4v2h-1.2l-1 2.1A7 7 0 1 1 9 7.6V6h3V4h2z" fill="currentColor"/><circle cx="10" cy="14" r="2.2" fill="#000" opacity="0.35"/></svg>
+          <b id="grenade-count">3</b>
+        </button>
+        <button id="reload-btn" class="icon-btn big" aria-label="Reload"><span>⟳</span></button>
+      </div>
       <button id="fire-btn" class="round-btn fire">FIRE</button>
     </div>
 

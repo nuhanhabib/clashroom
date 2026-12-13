@@ -100,18 +100,29 @@ export function loadPoseDetector() {
     detectorPromise = (async () => {
       const mp = await import(CONFIG.MEDIAPIPE_URL);
       const fileset = await mp.FilesetResolver.forVisionTasks(CONFIG.MEDIAPIPE_WASM);
-      const make = delegate => mp.PoseLandmarker.createFromOptions(fileset, {
-        baseOptions: { modelAssetPath: CONFIG.POSE_MODEL_URL, delegate },
+      const make = (model, delegate) => mp.PoseLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: model, delegate },
         runningMode: 'VIDEO',
         numPoses: CONFIG.MAX_POSES,
-        minPoseDetectionConfidence: 0.5,
-        minPosePresenceConfidence: 0.5,
-        minTrackingConfidence: 0.5,
+        minPoseDetectionConfidence: 0.3,
+        minPosePresenceConfidence: 0.3,
+        minTrackingConfidence: 0.3,
       });
-      let landmarker;
-      try { landmarker = await make('GPU'); }
-      catch (e) { landmarker = await make('CPU'); }
-      return new PoseDetector(landmarker);
+      const options = [
+        [CONFIG.POSE_MODEL_FULL, 'GPU', 'full'],
+        [CONFIG.POSE_MODEL_LITE, 'GPU', 'lite'],
+        [CONFIG.POSE_MODEL_LITE, 'CPU', 'lite-cpu'],
+      ];
+      let lastErr;
+      for (const [model, delegate, label] of options) {
+        try {
+          const lm = await make(model, delegate);
+          const d = new PoseDetector(lm);
+          d.label = label;
+          return d;
+        } catch (e) { lastErr = e; }
+      }
+      throw lastErr;
     })();
     detectorPromise.catch(() => { detectorPromise = null; });
   }
@@ -282,14 +293,47 @@ function distToSegment(p, a, b) {
   return Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
 }
 
-// Which body part (if any) is at point (x, y)? Head is checked first.
-export function hitPart(geom, x, y) {
+function distToPolygon(p, poly) {
+  if (pointInPolygon(p, poly)) return 0;
+  let d = Infinity;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) d = Math.min(d, distToSegment(p, poly[j], poly[i]));
+  return d;
+}
+
+// How far point (x, y) is outside each body part (0 or less = directly on it).
+function partExcess(geom, p) {
+  const out = [
+    ['head', Math.hypot(p.x - geom.head.c.x, p.y - geom.head.c.y) - geom.head.r],
+    ['torso', distToPolygon(p, geom.torso)],
+  ];
+  for (const s of geom.arms) out.push(['arm', distToSegment(p, s.a, s.b) - s.r]);
+  for (const s of geom.legs) out.push(['leg', distToSegment(p, s.a, s.b) - s.r]);
+  return out;
+}
+
+const PRIORITY = { head: 0, torso: 1, arm: 2, leg: 3 };
+
+// Which body part is at point (x, y)? With aim help, a near miss still counts.
+// Returns { part, excess } or null. Direct hits win over near misses; among
+// direct hits the head counts first.
+export function hitTest(geom, x, y, assist = 0, headAssist = 0) {
   const p = { x, y };
-  if (Math.hypot(p.x - geom.head.c.x, p.y - geom.head.c.y) <= geom.head.r) return 'head';
-  if (pointInPolygon(p, geom.torso)) return 'torso';
-  for (const s of geom.arms) if (distToSegment(p, s.a, s.b) <= s.r) return 'arm';
-  for (const s of geom.legs) if (distToSegment(p, s.a, s.b) <= s.r) return 'leg';
-  return null;
+  let direct = null, near = null;
+  for (const [part, e] of partExcess(geom, p)) {
+    if (e <= 0) {
+      if (!direct || PRIORITY[part] < PRIORITY[direct.part]) direct = { part, excess: e };
+    } else {
+      const tol = (part === 'head' ? headAssist : assist) * geom.scale;
+      if (e <= tol && (!near || e < near.excess)) near = { part, excess: e };
+    }
+  }
+  return direct || near;
+}
+
+// Strict version: which body part is exactly at (x, y)?
+export function hitPart(geom, x, y) {
+  const r = hitTest(geom, x, y, 0, 0);
+  return r ? r.part : null;
 }
 
 // Median shirt colour from the upper chest area of a body.

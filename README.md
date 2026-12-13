@@ -10,11 +10,13 @@ Your phone's camera is the gun: point it at another player, press **FIRE**, and 
 - 2–10 players, joined with a 5-letter room code
 - Every player starts with **1000 HP**
 - Damage: **head 200 · body 100 · arm 80 · leg 50**
-- 30-round magazine, auto-reload when empty, manual reload button
+- Health slowly refills after 5 seconds without being hit
+- Rifle: 30-round magazine, fast 1.3-second reload (automatic when empty, or tap reload any time)
+- **Grenade**: 3 per match, one comes back every 30 seconds. It explodes 1 second after you throw it and hits every player near the centre of your screen (100–300 damage)
 - AIM button zooms in with a red-dot sight
-- Live health of every player, kill feed, damage numbers, hit markers, vibration when you're hit
+- Aim help: near misses just beside a player still count, so fast-moving targets are easier to hit
+- Live health of every player, kill feed, stacking damage numbers, hit markers, vibration when you're hit
 - Last player standing wins. If the 5-minute timer runs out, the highest health wins
-- Built-in clip recorder (camera + HUD + sound)
 - Practice mode for one phone
 - No app install, no accounts, no paid services
 
@@ -32,7 +34,8 @@ Your phone's camera is the gun: point it at another player, press **FIRE**, and 
 4. One player taps **Create room** and reads out the code. Everyone else types the code and taps **Join**.
 5. If the lobby warns that two shirts look alike, one of those players should change shirt and scan again.
 6. The host taps **Start match**. After a 3-2-1 countdown, go!
-7. Hold your phone sideways and point the crosshair at a player. When it turns red and shows their name, press **FIRE**.
+7. Hold your phone sideways and point the crosshair at a player. When it turns red and shows their name, hold **FIRE**.
+8. For a group of players, tap the **grenade** button and keep them in the middle of your screen until it explodes.
 
 **Tips**
 
@@ -65,9 +68,9 @@ Then open `http://localhost:8000` (the camera works on `localhost`). Phones need
 
 | Part | How |
 |---|---|
-| Finding people | [MediaPipe Pose Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker) runs inside the browser and finds 33 body points (nose, shoulders, elbows, hips, knees…) for up to 4 people per frame. |
-| Body part hit | The body points are turned into shapes: a circle for the head, a box for the body, thick lines for arms and legs. The game checks which shape is under the crosshair. |
-| Who was hit | The shirt colour is read from the chest box and compared with each player's scanned colour (CIELAB colour distance, with lightness weighted lower so shadows matter less). When a shirt can't be read for a moment (for example someone turns sideways), the game keeps that person's identity for 1.5 seconds. |
+| Finding people | [MediaPipe Pose Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker) runs inside the browser and finds 33 body points (nose, shoulders, elbows, hips, knees…) for up to 4 people per frame. It uses the more accurate "full" model, or the faster "lite" model on phones that can't run the full one. |
+| Body part hit | The body points are turned into shapes: a circle for the head, a box for the body, thick lines for arms and legs. The game checks which shape is under the crosshair. A shot just beside a body still counts (aim help), and a target that left the crosshair a split second ago still counts. |
+| Who was hit | The shirt colour is read from the chest box and compared with each player's scanned colour (CIELAB colour distance, with lightness weighted lower so shadows matter less). Each phone slowly learns how every shirt looks through its own camera. When a shirt can't be read for a moment (for example someone turns sideways), the game keeps that person's identity for 1.5 seconds. When only one opponent is left, anyone in view counts as them. |
 | Multiplayer | Phones connect directly to each other with WebRTC through [PeerJS](https://peerjs.com/). The free public PeerJS server is only used to introduce the phones to each other. The host's phone is the referee: it checks every hit, keeps everyone's health and decides the winner. Only small messages are sent, never video. |
 | Sounds | Generated with the Web Audio API, so no sound files are needed. |
 
@@ -83,11 +86,15 @@ Everything is in [`js/config.js`](js/config.js):
 |---|---|---|
 | `MAX_HP` | 1000 | Starting health |
 | `DAMAGE` | head 200, torso 100, arm 80, leg 50 | Damage per hit |
-| `MAG_SIZE` / `RELOAD_MS` | 30 / 2000 | Magazine size and reload time |
-| `FIRE_INTERVAL_MS` | 150 | Time between shots while FIRE is held |
+| `REGEN_DELAY_MS` / `REGEN_PER_SEC` | 5000 / 25 | Health refill (set `REGEN_PER_SEC` to 0 to turn it off) |
+| `MAG_SIZE` / `RELOAD_MS` | 30 / 1300 | Magazine size and reload time |
+| `FIRE_INTERVAL_MS` | 120 | Time between shots while FIRE is held |
+| `GRENADES` / `GRENADE_RECHARGE_MS` | 3 / 30000 | Grenades per match and how fast one comes back |
+| `GRENADE_MAX_DMG` / `GRENADE_MIN_DMG` | 300 / 100 | Grenade damage at the centre / edge of the blast |
+| `AIM_ASSIST` | 0.18 | How forgiving near misses are (0 = exact hits only) |
 | `MIN_PLAYERS` / `MAX_PLAYERS` | 2 / 10 | Players needed to start / room limit |
 | `MATCH_SECONDS` | 300 | Match length |
-| `COLOR_MATCH_MAX` | 30 | How close a shirt must be to count as a player (raise it if hits on real players are missed, lower it if the wrong player gets hit) |
+| `COLOR_MATCH_MAX` | 38 | How close a shirt must be to count as a player (raise it if hits on real players are missed, lower it if the wrong player gets hit) |
 | `COLOR_TOO_CLOSE` | 20 | When the lobby warns about similar shirts |
 
 ## Project structure
@@ -101,7 +108,6 @@ js/vision.js          camera, pose detection, body shapes, hit test, colour samp
 js/color.js           colour conversion and matching
 js/host.js            referee logic on the host phone (health, hits, winner)
 js/net.js             room codes and connections (PeerJS)
-js/recorder.js        gameplay clip recording
 js/sound.js           generated sound effects
 js/config.js          game rules and settings
 manifest.webmanifest  "Add to Home screen" settings

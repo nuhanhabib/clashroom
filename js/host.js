@@ -36,14 +36,21 @@ export class HostGame {
     const p = {
       id: key, isHost, connected: true, droppedAt: 0, lastSeen: this.now(),
       name: '', rgb: null, lab: null, thumb: null,
-      hp: CONFIG.MAX_HP, alive: true, kills: 0, damage: 0, headshots: 0, hits: 0,
-      lastHitAt: 0, killedBy: null, outOrder: 0,
     };
+    this._resetStats(p);
     this._applyProfile(p, profile);
     this.players.set(key, p);
     this.order.push(key);
     this.broadcastRoster();
     return { ok: true };
+  }
+
+  _resetStats(p) {
+    Object.assign(p, {
+      hp: CONFIG.MAX_HP, alive: true, kills: 0, damage: 0, headshots: 0, hits: 0, booms: 0,
+      lastHitAt: 0, lastHurtAt: 0, lastBoomAt: 0, killedBy: null, outOrder: 0,
+      grenades: CONFIG.GRENADES, grenadeAt: 0,
+    });
   }
 
   _applyProfile(p, profile) {
@@ -108,6 +115,9 @@ export class HostGame {
       case 'hit':
         this.hit(key, msg.target, msg.part);
         break;
+      case 'boom':
+        this.boom(key, msg.hits);
+        break;
       case 'leave':
         if (this.phase === 'playing' || this.phase === 'countdown') this._eliminate(p, null, 'left');
         this.disconnect(key);
@@ -129,11 +139,10 @@ export class HostGame {
     this.endAt = this.startAt + CONFIG.MATCH_SECONDS * 1000;
     this.eliminations = 0;
     for (const p of this.players.values()) {
-      Object.assign(p, {
-        hp: CONFIG.MAX_HP, alive: true, kills: 0, damage: 0, headshots: 0, hits: 0,
-        lastHitAt: 0, killedBy: null, outOrder: 0,
-      });
+      this._resetStats(p);
+      p.grenadeAt = this.startAt;
     }
+    this.lastTick = now;
     this.broadcastRoster();
     this.broadcast({
       t: 'start',
@@ -156,18 +165,46 @@ export class HostGame {
     if (now - shooter.lastHitAt < CONFIG.FIRE_INTERVAL_MS * 0.6) return;
     shooter.lastHitAt = now;
 
-    const dealt = Math.min(dmg, target.hp);
-    target.hp -= dealt;
-    shooter.damage += dealt;
     shooter.hits += 1;
     if (part === 'head') shooter.headshots += 1;
-    const killed = target.hp <= 0;
+    this._damage(shooter, target, part, dmg, part === 'head' ? 'headshot' : 'down');
+  }
 
-    this.send(target.id, { t: 'hurt', by: shooter.id, part, dmg, hp: target.hp });
-    this.send(shooter.id, { t: 'hitok', target: target.id, part, dmg, hp: target.hp, kill: killed });
+  _damage(shooter, target, part, dmg, killKind) {
+    const now = this.now();
+    const dealt = Math.min(dmg, target.hp);
+    target.hp -= dealt;
+    target.lastHurtAt = now;
+    shooter.damage += Math.round(dealt);
+    const killed = target.hp <= 0;
+    const hp = Math.max(0, Math.round(target.hp));
+    this.send(target.id, { t: 'hurt', by: shooter.id, part, dmg, hp });
+    this.send(shooter.id, { t: 'hitok', target: target.id, part, dmg, hp, kill: killed });
     if (killed) {
       shooter.kills += 1;
-      this._eliminate(target, shooter, part === 'head' ? 'headshot' : 'down');
+      this._eliminate(target, shooter, killKind);
+    }
+    this.dirty = true;
+  }
+
+  // Grenade: hits = [{ target, dmg }]. A throw with no hits still uses a grenade.
+  boom(shooterKey, hits) {
+    if (this.phase !== 'playing') return;
+    const now = this.now();
+    const shooter = this.players.get(shooterKey);
+    if (!shooter || !shooter.alive || shooter.grenades <= 0) return;
+    if (now - shooter.lastBoomAt < CONFIG.GRENADE_FUSE_MS * 0.8) return;
+    shooter.lastBoomAt = now;
+    if (shooter.grenades === CONFIG.GRENADES) shooter.grenadeAt = now;
+    shooter.grenades -= 1;
+    shooter.booms += 1;
+    const seen = new Set();
+    for (const h of Array.isArray(hits) ? hits.slice(0, CONFIG.MAX_PLAYERS) : []) {
+      const target = this.players.get(h && h.target);
+      if (!target || target === shooter || !target.alive || seen.has(target.id)) continue;
+      seen.add(target.id);
+      const dmg = Math.max(0, Math.min(CONFIG.GRENADE_MAX_DMG, Math.round(Number(h.dmg) || 0)));
+      if (dmg > 0) this._damage(shooter, target, 'boom', dmg, 'boom');
     }
     this.dirty = true;
   }
@@ -202,6 +239,21 @@ export class HostGame {
         }
       }
     }
+    if (this.phase === 'playing') {
+      const dt = Math.max(0, Math.min(1000, now - (this.lastTick || now))) / 1000;
+      for (const p of this.players.values()) {
+        if (!p.alive) continue;
+        if (CONFIG.REGEN_PER_SEC > 0 && p.hp < CONFIG.MAX_HP && now - p.lastHurtAt > CONFIG.REGEN_DELAY_MS) {
+          p.hp = Math.min(CONFIG.MAX_HP, p.hp + CONFIG.REGEN_PER_SEC * dt);
+        }
+        if (p.grenades < CONFIG.GRENADES && now - p.grenadeAt >= CONFIG.GRENADE_RECHARGE_MS) {
+          p.grenades += 1;
+          p.grenadeAt = now;
+          this.dirty = true;
+        }
+      }
+    }
+    this.lastTick = now;
     if (this.phase === 'playing' && now >= this.endAt) {
       const alive = [...this.players.values()].filter(p => p.alive);
       const top = Math.max(0, ...alive.map(p => p.hp));
@@ -220,7 +272,8 @@ export class HostGame {
       remainingMs: Math.max(0, this.endAt - Math.max(now, this.startAt)),
       untilStartMs: Math.max(0, this.startAt - now),
       players: this.order.map(k => this.players.get(k)).filter(Boolean).map(p => ({
-        id: p.id, hp: p.hp, alive: p.alive, kills: p.kills, connected: p.connected,
+        id: p.id, hp: Math.max(0, Math.round(p.hp)), alive: p.alive, kills: p.kills,
+        connected: p.connected, grenades: p.grenades,
       })),
     };
   }
@@ -254,7 +307,7 @@ export class HostGame {
       .sort((a, b) =>
         (b.alive - a.alive) || (b.hp - a.hp) || (b.outOrder - a.outOrder) || (b.kills - a.kills))
       .map(p => ({
-        id: p.id, name: p.name, hp: p.hp, alive: p.alive, kills: p.kills,
+        id: p.id, name: p.name, hp: Math.max(0, Math.round(p.hp)), alive: p.alive, kills: p.kills,
         damage: p.damage, headshots: p.headshots, hits: p.hits,
       }));
     this.lastEnd = { t: 'end', reason, winners, standings };
