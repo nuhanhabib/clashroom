@@ -147,14 +147,14 @@ h2 { margin: 0; font-size: 20px; }
   background: rgba(0,0,0,0.55); padding: 4px 10px; border-radius: 6px; font-size: 13px; font-weight: 800;
   letter-spacing: 0.5px; white-space: nowrap;
 }
-#combo {
-  position: absolute; left: calc(50% + 40px); top: calc(50% - 60px);
-  font-weight: 900; font-size: 34px; color: #fff; text-shadow: 0 2px 6px rgba(0,0,0,0.85);
-  font-variant-numeric: tabular-nums;
-}
-#combo.head { color: var(--accent-2); }
-#combo.pop { animation: pop 0.18s ease-out; }
-@keyframes pop { 0% { transform: scale(1.45); } 100% { transform: scale(1); } }
+#dmg-layer { position: absolute; inset: 0; }
+.dmg { position: absolute; font-weight: 900; font-size: 26px; color: #fff; text-shadow: 0 2px 5px rgba(0,0,0,0.85); animation: dmg 0.8s ease-out forwards; }
+.dmg.head { color: var(--accent-2); font-size: 34px; }
+@keyframes dmg { 0% { transform: translateY(0) scale(1.35); opacity: 1; } 100% { transform: translateY(-36px) scale(1); opacity: 0; } }
+#streak { position: absolute; inset: 0; pointer-events: none; opacity: 0; transition: opacity 0.25s;
+  background: radial-gradient(ellipse at center, rgba(220,0,0,0) 35%, rgba(220,0,20,0.55) 80%, rgba(170,0,0,0.85) 100%); }
+#streak.kill { animation: killflash 0.7s ease-out; }
+@keyframes killflash { 0% { opacity: 1; background-color: rgba(200,0,0,0.45); } 100% { opacity: 0; background-color: rgba(200,0,0,0); } }
 
 .hud-top { position: absolute; top: calc(10px + var(--safe-t)); left: calc(14px + var(--safe-l)); right: calc(14px + var(--safe-r)); display: flex; align-items: flex-start; }
 .hud-tl { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
@@ -250,28 +250,17 @@ h2 { margin: 0; font-size: 20px; }
   45% { translate: -6px -4px; } 60% { translate: 5px 6px; } 80% { translate: -3px 2px; }
 }
 @keyframes spin { to { transform: rotate(360deg); } }
-#screen-game.dead .round-btn, #screen-game.dead #reload-btn,
-#screen-game.dead #gun-wrap { opacity: 0.25; pointer-events: none; }
+#screen-game.dead .round-btn, #screen-game.dead #reload-btn, #screen-game.dead #grenade-btn { opacity: 0.25; pointer-events: none; }
+
 
 #countdown {
   position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
   font-size: 120px; font-weight: 900; text-shadow: 0 4px 20px rgba(0,0,0,0.8); color: #fff;
 }
 
-/* Gun & sight */
-#gun-wrap { position: absolute; right: 0; bottom: -9vh; width: min(40vw, 500px); pointer-events: none; transition: transform 0.15s, opacity 0.15s; }
-#gun { width: 100%; display: block; filter: drop-shadow(0 6px 12px rgba(0,0,0,0.5)); }
-#gun-wrap.kick { animation: kick 0.09s ease-out; }
-@keyframes kick { 0% { transform: translate(10px, 10px) rotate(1.5deg); } 100% { transform: none; } }
-#screen-game.aiming #gun-wrap { transform: translateY(70%); opacity: 0; }
-#muzzle {
-  position: absolute; left: 10%; top: 31%; width: 70px; height: 70px; margin: -35px 0 0 -35px; opacity: 0;
-  background: radial-gradient(circle, #fff6c2 0%, #ffb347 30%, rgba(255,120,0,0) 70%); border-radius: 50%;
-}
-#muzzle.show { animation: flash 0.07s ease-out; }
-@keyframes flash { 0% { opacity: 1; transform: scale(1.2); } 100% { opacity: 0; transform: scale(0.6); } }
-#sight { position: absolute; left: 50%; top: 50%; width: min(78vh, 70vw); transform: translate(-50%, -50%); pointer-events: none; opacity: 0; transition: opacity 0.12s; }
-#screen-game.aiming #sight { opacity: 1; }
+/* 3D gun */
+#gun-canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#screen-game.dead #gun-canvas { opacity: 0.35; }
 
 /* Overlays */
 .overlay { position: absolute; inset: 0; background: rgba(5,7,10,0.6); display: flex; align-items: center; justify-content: center; padding: 16px; }
@@ -292,7 +281,6 @@ h2 { margin: 0; font-size: 20px; }
 #rotate-hint { display: none; position: absolute; bottom: 45%; left: 0; right: 0; text-align: center; font-size: 13px; font-weight: 700; text-shadow: 0 1px 3px #000; pointer-events: none; }
 @media (orientation: portrait) {
   #rotate-hint { display: block; }
-  #gun-wrap { width: 70vw; }
   .vbar { height: 90px; }
   .hp-box, .ammo-box { margin-bottom: 90px; }
 }

@@ -9,13 +9,14 @@ Your phone's camera is the gun: point it at another player, press **FIRE**, and 
 
 - 2–10 players, joined with a 5-letter room code
 - Every player starts with **1000 HP**
-- Damage: **head 200 · body 100 · arm 80 · leg 50**
+- Damage per hit: **head 200 · body 80 · arm/hand 50 · leg 50**. Nothing else does damage
 - Health slowly refills after 5 seconds without being hit
 - Rifle: 30-round magazine, fast 1.3-second reload (automatic when empty, or tap reload any time)
 - **Grenade**: 3 per match, one comes back every 30 seconds. It explodes 1 second after you throw it and hits every player near the centre of your screen (100–300 damage)
 - AIM button zooms in with a red-dot sight
-- Aim help: near misses just beside a player still count, so fast-moving targets are easier to hit
-- Live health of every player, kill feed, stacking damage numbers, hit markers, vibration when you're hit
+- Two detectors check every target: a body-point model (head, shoulders, arms, legs) and a person detector, so chairs, computers and other objects can't be hit
+- 3D rifle with gloved hands, red-dot sight, recoil, muzzle flash and reload animation
+- Live health of every player, kill feed, damage numbers on every hit, hit markers, a red screen edge when you land several hits in a row, vibration when you're hit
 - Last player standing wins. If the 5-minute timer runs out, the highest health wins
 - Practice mode for one phone
 - No app install, no accounts, no paid services
@@ -68,9 +69,9 @@ Then open `http://localhost:8000` (the camera works on `localhost`). Phones need
 
 | Part | How |
 |---|---|
-| Finding people | [MediaPipe Pose Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker) runs inside the browser and finds 33 body points (nose, shoulders, elbows, hips, knees…) for up to 4 people per frame. It uses the more accurate "full" model, or the faster "lite" model on phones that can't run the full one. |
-| Body part hit | The body points are turned into shapes: a circle for the head, a box for the body, thick lines for arms and legs. The game checks which shape is under the crosshair. A shot just beside a body still counts (aim help), and a target that left the crosshair a split second ago still counts. |
-| Who was hit | The shirt colour is read from the chest box and compared with each player's scanned colour (CIELAB colour distance, with lightness weighted lower so shadows matter less). Each phone slowly learns how every shirt looks through its own camera. When a shirt can't be read for a moment (for example someone turns sideways), the game keeps that person's identity for 1.5 seconds. When only one opponent is left, anyone in view counts as them. |
+| Finding people | [MediaPipe Pose Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker) runs inside the browser and finds 33 body points (nose, shoulders, elbows, hips, knees…) for up to 4 people per frame. It uses the more accurate "full" model, or the faster "lite" model on phones that can't run the full one. A second model (EfficientDet person detector) must also see a person in the same place, and a body must be seen in 2 frames in a row, before it can be hit. Body points that aren't clearly visible are ignored. |
+| Body part hit | The body points are turned into shapes: a circle for the head, a box for the body, thick lines for arms and legs. The game checks which shape is under the crosshair. The head only counts above the shoulder line, so neck and shoulder shots count as body. A shot must be inside the person's outline. |
+| Who was hit | The shirt colour is read from the chest box and compared with each player's scanned colour (CIELAB colour distance, with lightness weighted lower so shadows matter less). Each phone slowly learns how every shirt looks through its own camera. When a shirt can't be read for a moment (for example someone turns sideways), the game keeps that person's identity for 1.5 seconds. In a 1-vs-1 match, anyone in view counts as the opponent. |
 | Multiplayer | Phones connect directly to each other with WebRTC through [PeerJS](https://peerjs.com/). The free public PeerJS server is only used to introduce the phones to each other. The host's phone is the referee: it checks every hit, keeps everyone's health and decides the winner. Only small messages are sent, never video. |
 | Sounds | Generated with the Web Audio API, so no sound files are needed. |
 
@@ -85,13 +86,14 @@ Everything is in [`js/config.js`](js/config.js):
 | Setting | Default | Meaning |
 |---|---|---|
 | `MAX_HP` | 1000 | Starting health |
-| `DAMAGE` | head 200, torso 100, arm 80, leg 50 | Damage per hit |
 | `REGEN_DELAY_MS` / `REGEN_PER_SEC` | 5000 / 25 | Health refill (set `REGEN_PER_SEC` to 0 to turn it off) |
 | `MAG_SIZE` / `RELOAD_MS` | 30 / 1300 | Magazine size and reload time |
 | `FIRE_INTERVAL_MS` | 120 | Time between shots while FIRE is held |
 | `GRENADES` / `GRENADE_RECHARGE_MS` | 3 / 30000 | Grenades per match and how fast one comes back |
 | `GRENADE_MAX_DMG` / `GRENADE_MIN_DMG` | 300 / 100 | Grenade damage at the centre / edge of the blast |
-| `AIM_ASSIST` | 0.18 | How forgiving near misses are (0 = exact hits only) |
+| `DAMAGE` | head 200, torso 80, arm 50, leg 50 | Damage per hit |
+| `AIM_ASSIST` | 0.04 | How forgiving near misses are (0 = exact hits only) |
+| `POSE_CONFIDENCE` / `VISIBILITY_MIN` | 0.6 / 0.6 | How sure the body detector must be (higher = fewer false targets) |
 | `MIN_PLAYERS` / `MAX_PLAYERS` | 2 / 10 | Players needed to start / room limit |
 | `MATCH_SECONDS` | 300 | Match length |
 | `COLOR_MATCH_MAX` | 38 | How close a shirt must be to count as a player (raise it if hits on real players are missed, lower it if the wrong player gets hit) |
@@ -104,7 +106,8 @@ index.html            screens and HUD
 css/style.css         all styling
 js/main.js            app flow: safety, profile, shirt scan, home, lobby
 js/game.js            the match on each phone: camera, aiming, shooting, HUD
-js/vision.js          camera, pose detection, body shapes, hit test, colour sampling
+js/vision.js          camera, body + person detection, body shapes, hit test, colour sampling
+js/gun3d.js           3D rifle and hands (three.js)
 js/color.js           colour conversion and matching
 js/host.js            referee logic on the host phone (health, hits, winner)
 js/net.js             room codes and connections (PeerJS)
@@ -124,4 +127,4 @@ icons/                logo and app icons
 ## Licences
 
 This project is released under the MIT Licence (see `LICENSE`).
-It uses MediaPipe Tasks Vision (Apache License 2.0) and PeerJS (MIT Licence), both loaded from the jsDelivr CDN.
+It uses MediaPipe Tasks Vision (Apache License 2.0), three.js (MIT Licence) and PeerJS (MIT Licence), all loaded from the jsDelivr CDN.
